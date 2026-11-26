@@ -11,6 +11,7 @@ The latency optimization initiative targets **sub-1-second Time-To-First-Token (
   - `event: token` `{"token": "..."}` — exact token streaming preserving all spacing and formatting.
   - `event: draft` `{"draft": {...}}` — emitted immediately upon completion of any draft mutation tool.
   - `event: done` `{"message": "..."}` — final assembled message (includes `"timing"` payload when `DEBUG_TIMING=true`).
+  - `event: cleared` `{"reason": "inactivity", "inactivity_timeout_minutes": N}` — emitted before the first token when the session was idle for longer than `INACTIVITY_TIMEOUT_MINUTES`. The UI should wipe the visible chat log on receipt.
   - `event: error` `{"ok": false, "error": "...", "message": "..."}`.
 - **MCP Tool Surface Unchanged**: Exactly 19 registered MCP tools with immutable schemas.
 - **Inventory & Pricing Correctness**:
@@ -132,6 +133,7 @@ Add or configure these variables in `.env`:
 | `PROFILE_CACHE_TTL` | integer | `120` | TTL (seconds) for customer profile cache |
 | `POPULARITY_CACHE_TTL` | integer | `300` | TTL (seconds) for menu popularity analytics cache |
 | `MENU_IN_PROMPT_MAX` | integer | `60` | Item count threshold before falling back to category-only prompt |
+| `INACTIVITY_TIMEOUT_MINUTES` | integer | `30` | Minutes of chat silence before history is dropped from LLM context. `0` disables the feature. Triggers `event: cleared` SSE. |
 
 ---
 

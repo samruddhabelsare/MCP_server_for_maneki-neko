@@ -71,6 +71,14 @@ class Settings(BaseSettings):
         default=5.0,
         description="Per-tool execution timeout in seconds (TOOL_TIMEOUT_S)",
     )
+    inactivity_timeout_minutes: int = Field(
+        default=30,
+        description=(
+            "Minutes of inactivity after which the chat context is treated as stale "
+            "and history is not sent to the LLM. Set to 0 to disable. "
+            "Env var: INACTIVITY_TIMEOUT_MINUTES"
+        ),
+    )
 
     # ── Phase 3 cache TTLs (seconds) ────────────────────────────────────────
     menu_cache_ttl: int = Field(default=45, description="Menu cache TTL in seconds")

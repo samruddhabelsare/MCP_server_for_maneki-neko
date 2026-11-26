@@ -25,6 +25,7 @@ import json
 import logging
 import time
 from collections.abc import AsyncGenerator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -475,7 +476,18 @@ async def execute_tool_call(
                     restaurant_id=session.restaurant_id,
                     limit=int(args.get("limit", 5)),
                 )
-                return {"ok": True, **history}
+                # Inject a formatting reminder directly in the tool result so
+                # the LLM always uses plain spoken language — no Markdown ever.
+                return {
+                    "ok": True,
+                    "_format_instruction": (
+                        "IMPORTANT: Summarise these orders in plain spoken words only. "
+                        "NO ** bold, NO bullet points, NO Markdown, NO raw JSON. "
+                        "Example: 'Aapka pichla order 20 Nov ko tha: 1 Ramen aur 2 Gyoza, total Rs. 650.' "
+                        "Keep it to 1-3 natural sentences."
+                    ),
+                    **history,
+                }
 
             elif name == "recommend_dishes":
                 recs = svc_recommend_dishes(
@@ -678,10 +690,11 @@ async def stream_orchestrator_chat(
     """Execute the AI waiter tool loop and stream SSE events to the browser.
 
     SSE Events:
-      - event: draft  -> when cart is modified (add/remove/qty/clear)
-      - event: token  -> text chunks of the assistant response
-      - event: done   -> final completed response
-      - event: error  -> fatal errors or timeouts
+      - event: cleared -> emitted before first token when inactivity wipes history
+      - event: draft   -> when cart is modified (add/remove/qty/clear)
+      - event: token   -> text chunks of the assistant response
+      - event: done    -> final completed response
+      - event: error   -> fatal errors or timeouts
     """
     t_start = time.monotonic()
     sid = UUID(str(session_id))
@@ -786,6 +799,33 @@ async def stream_orchestrator_chat(
     setup_ms = round((time.monotonic() - t_setup_start) * 1000, 1)
     timing["setup_ms"] = setup_ms
 
+    # ── 3b. Inactivity check — drop stale history ────────────────────────────
+    # If the most recent message in this session is older than
+    # INACTIVITY_TIMEOUT_MINUTES, treat the conversation as expired and
+    # start fresh so the bot doesn't confuse a new visit with an old one.
+    history_was_cleared = False
+    if cfg.inactivity_timeout_minutes > 0 and past_msgs:
+        # Find the most recent message that has a created_at timestamp
+        last_ts: datetime | None = None
+        for m in reversed(past_msgs):
+            if m.created_at:
+                last_ts = m.created_at
+                break
+        if last_ts is not None:
+            # Ensure tz-aware comparison
+            if last_ts.tzinfo is None:
+                last_ts = last_ts.replace(tzinfo=UTC)
+            cutoff = datetime.now(UTC) - timedelta(minutes=cfg.inactivity_timeout_minutes)
+            if last_ts < cutoff:
+                logger.info(
+                    "Inactivity timeout: last message at %s, cutoff %s — clearing context for session %s",
+                    last_ts.isoformat(),
+                    cutoff.isoformat(),
+                    sid,
+                )
+                past_msgs = []
+                history_was_cleared = True
+
     # ── 4. Build system prompt (Phase 5 compact menu) ─────────────────────────
     sys_prompt = build_system_prompt(
         character=character,
@@ -813,6 +853,15 @@ async def stream_orchestrator_chat(
     # Append user message if not already last
     if not messages or messages[-1].get("content") != user_message:
         messages.append({"role": "user", "content": user_message})
+
+    # ── 5b. Emit 'cleared' SSE if history was wiped due to inactivity ────────
+    # The UI should listen for this event and wipe the visible chat log so the
+    # customer sees a fresh conversation (the current user message will follow).
+    if history_was_cleared:
+        yield _format_sse("cleared", {
+            "reason": "inactivity",
+            "inactivity_timeout_minutes": cfg.inactivity_timeout_minutes,
+        })
 
     # ── 6. Get shared httpx client from app.state (Phase 1) ──────────────────
     # Import lazily to avoid circular dep at module level

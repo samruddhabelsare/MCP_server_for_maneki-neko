@@ -72,6 +72,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         popularity_ttl=cfg.popularity_cache_ttl,
     )
 
+    # Flush prompt cache on every startup so updated DOMAIN_RULES / personas
+    # take effect immediately without waiting for the 5-minute TTL to expire.
+    from maneki.cache import prompt_cache  # noqa: PLC0415
+    prompt_cache.clear()
+    logger.info('"Prompt cache cleared on startup"')
+
     # Phase 1: Create long-lived shared HTTP client with keep-alive
     # Use HTTP/2 only if the h2 package is installed
     http2_enabled = False
