@@ -15,6 +15,7 @@ Customer-scoped tools:
   - set_quantity
   - clear_order
   - get_order_status
+  - get_order_history
   - recommend_dishes
 """
 from __future__ import annotations
@@ -45,7 +46,7 @@ from maneki.services.drafts import (
 )
 from maneki.services.menu import get_menu_item as svc_get_menu_item
 from maneki.services.menu import search_menu as svc_search_menu
-from maneki.services.orders import get_latest_active_order
+from maneki.services.orders import get_customer_order_history, get_latest_active_order
 from maneki.services.recommend import recommend_dishes as svc_recommend_dishes
 
 mcp_customer = FastMCP(
@@ -256,6 +257,30 @@ async def get_order_status(ctx: Context[Any, Any] | None = None) -> dict[str, An
             total_amount=order.total_amount,
             created_at=order.created_at.isoformat() if order.created_at else None,
         )
+    except ManekiError as exc:
+        return exc.to_dict()
+    except Exception as exc:
+        return err("internal_error", str(exc))
+
+
+@mcp_customer.tool()
+async def get_order_history(
+    limit: int = 5,
+    ctx: Context[Any, Any] | None = None,
+) -> dict[str, Any]:
+    """Retrieve the customer's previous/past orders for this restaurant.
+
+    Returns up to `limit` (1-10) past orders ordered most recent first,
+    including items, quantities, prices, total amount, status, and timestamps.
+    """
+    try:
+        session = require_session(ctx)
+        history = get_customer_order_history(
+            customer_id=session.customer_id,
+            restaurant_id=session.restaurant_id,
+            limit=limit,
+        )
+        return ok(**history)
     except ManekiError as exc:
         return exc.to_dict()
     except Exception as exc:

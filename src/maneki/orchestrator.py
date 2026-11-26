@@ -62,7 +62,7 @@ from maneki.services.menu import (
 from maneki.services.menu import (
     search_menu as svc_search_menu,
 )
-from maneki.services.orders import get_latest_active_order
+from maneki.services.orders import get_customer_order_history, get_latest_active_order
 from maneki.services.personas import build_system_prompt
 from maneki.services.recommend import recommend_dishes as svc_recommend_dishes
 
@@ -280,6 +280,22 @@ CUSTOMER_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "get_order_history",
+            "description": "Retrieve the customer's previous/past orders for this restaurant (most recent first), including items, quantities, prices, total amount, status, and timestamps. Use this when the customer asks about their previous order, past orders, order history, or what they ordered last time.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of past orders to return (1-10, default 5).",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "recommend_dishes",
             "description": "Get personalized dish recommendations ranked by customer history, preferences, and popularity, with reasons.",
             "parameters": {
@@ -452,6 +468,14 @@ async def execute_tool_call(
                     "items": [it.model_dump() for it in order.items],
                     "total_amount": order.total_amount,
                 }
+
+            elif name == "get_order_history":
+                history = get_customer_order_history(
+                    customer_id=session.customer_id,
+                    restaurant_id=session.restaurant_id,
+                    limit=int(args.get("limit", 5)),
+                )
+                return {"ok": True, **history}
 
             elif name == "recommend_dishes":
                 recs = svc_recommend_dishes(
@@ -860,6 +884,14 @@ async def stream_orchestrator_chat(
                             if ttft_ms is None:
                                 ttft_ms = round((time.monotonic() - t_start) * 1000, 1)
                                 timing["ttft_ms"] = ttft_ms
+                            if (
+                                not text_in_this_round
+                                and final_text_accumulated
+                                and not final_text_accumulated[-1].isspace()
+                                and not text_delta[0].isspace()
+                            ):
+                                yield _format_sse("token", {"token": " "})
+                                final_text_accumulated += " "
                             yield _format_sse("token", {"token": text_delta})
                             text_in_this_round += text_delta
 

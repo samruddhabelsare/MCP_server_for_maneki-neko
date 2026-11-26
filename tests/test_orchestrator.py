@@ -185,6 +185,7 @@ def test_customer_tools_openai_format() -> None:
         "set_quantity",
         "clear_order",
         "get_order_status",
+        "get_order_history",
         "recommend_dishes",
     }
     found_names = {t["function"]["name"] for t in CUSTOMER_TOOLS}
@@ -582,3 +583,85 @@ def test_rest_chat_endpoint_invalid_session() -> None:
         json={"message": "Hello"},
     )
     assert resp.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_call_get_order_history(
+    test_data: dict[str, Any],
+    fake_db: Any,
+) -> None:
+    rid = test_data["restaurant_id"]
+    cid = test_data["customer_id"]
+    sid = test_data["session_id"]
+
+    # Seed two previous orders for this customer
+    older_id = str(uuid4())
+    newer_id = str(uuid4())
+    t_old = (datetime.now(UTC) - timedelta(days=5)).isoformat()
+    t_new = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    fake_db.seed(
+        "orders",
+        [
+            {
+                "id": older_id,
+                "restaurant_id": str(rid),
+                "customer_id": str(cid),
+                "table_number": 2,
+                "items": [{"name": "Chicken Ramen", "qty": 1, "price": 350.0, "instructions": ""}],
+                "total_amount": 350.0,
+                "status": "billed",
+                "created_at": t_old,
+            },
+            {
+                "id": newer_id,
+                "restaurant_id": str(rid),
+                "customer_id": str(cid),
+                "table_number": 4,
+                "items": [
+                    {"name": "Spicy Tonkotsu", "qty": 2, "price": 420.0, "instructions": "extra hot"},
+                    {"name": "Matcha Ice Cream", "qty": 1, "price": 180.0, "instructions": ""},
+                ],
+                "total_amount": 1020.0,
+                "status": "billed",
+                "created_at": t_new,
+            },
+        ],
+    )
+
+    ctx = SessionContext(
+        session_id=sid,
+        restaurant_id=rid,
+        table_number=4,
+        customer_id=cid,
+        character="neko",
+    )
+    res, is_mut, updated = await execute_tool_call(
+        name="get_order_history",
+        args={"limit": 5},
+        session=ctx,
+    )
+    assert is_mut is False
+    assert updated is None
+    assert res["ok"] is True
+    assert res["count"] == 2
+    assert res["orders"][0]["order_id"] == newer_id
+    assert res["orders"][0]["total_amount"] == 1020.0
+    assert res["orders"][0]["items"][0]["name"] == "Spicy Tonkotsu"
+    assert res["orders"][1]["order_id"] == older_id
+
+    # Guest session returns empty history cleanly
+    guest_ctx = SessionContext(
+        session_id=sid,
+        restaurant_id=rid,
+        table_number=4,
+        customer_id=None,
+        character="neko",
+    )
+    guest_res, _, _ = await execute_tool_call(
+        name="get_order_history",
+        args={},
+        session=guest_ctx,
+    )
+    assert guest_res["ok"] is True
+    assert guest_res["count"] == 0
+    assert guest_res["orders"] == []

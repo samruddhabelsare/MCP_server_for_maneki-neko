@@ -195,6 +195,44 @@ def list_customer_history(
     return [_parse_order(r) for r in rows]
 
 
+def get_customer_order_history(
+    customer_id: UUID | str | None,
+    restaurant_id: UUID | str,
+    limit: int = 5,
+) -> dict[str, Any]:
+    """Return formatted past orders for a customer session (or empty for guests)."""
+    if not customer_id:
+        return {
+            "orders": [],
+            "count": 0,
+            "message": "No customer history available for guest sessions.",
+        }
+    clamped_limit = min(max(int(limit), 1), 10)
+    orders = list_customer_history(
+        customer_id=customer_id,
+        restaurant_id=restaurant_id,
+        limit=clamped_limit,
+    )
+    formatted_orders = [
+        {
+            "order_id": str(o.id),
+            "status": o.status,
+            "table_number": o.table_number,
+            "items": [it.model_dump() for it in o.items],
+            "total_amount": o.total_amount,
+            "created_at": o.created_at.isoformat() if o.created_at else None,
+        }
+        for o in orders
+    ]
+    if not formatted_orders:
+        return {
+            "orders": [],
+            "count": 0,
+            "message": "No previous orders found for this customer.",
+        }
+    return {"orders": formatted_orders, "count": len(formatted_orders)}
+
+
 def get_latest_active_order(
     session_id: UUID | str,
 ) -> Order | None:
