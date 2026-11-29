@@ -37,7 +37,13 @@ from maneki.config import get_settings
 from maneki.errors import ManekiError, ValidationError
 from maneki.models import SessionContext
 from maneki.services.cart_intent import exact_catalog_match, find_cart_intent
-from maneki.services.conversations import load_messages, save_message, save_messages
+from maneki.services.conversations import (
+    ReplyTurn,
+    load_messages,
+    save_message,
+    save_messages,
+    save_reply_turn,
+)
 from maneki.services.customers import get_customer_context as svc_get_customer_context
 from maneki.services.drafts import (
     add_item as svc_add_item,
@@ -704,6 +710,7 @@ async def stream_orchestrator_chat(
     character: str,
     user_message: str,
     draft_id: UUID | None = None,
+    reply_turn: ReplyTurn | None = None,
 ) -> AsyncGenerator[str, None]:
     """Execute the AI waiter tool loop and stream SSE events to the browser.
 
@@ -739,9 +746,13 @@ async def stream_orchestrator_chat(
             await pending_prior
 
     def start_user_write() -> asyncio.Task[Any]:
-        task = _track_task(asyncio.create_task(asyncio.to_thread(
-            save_message, sid, rid, "user", user_message,
-        )))
+        task: asyncio.Task[Any]
+        if reply_turn is None:
+            task = asyncio.create_task(asyncio.to_thread(save_message, sid, rid, "user", user_message))
+        else:
+            task = asyncio.create_task(asyncio.to_thread(save_reply_turn, sid, rid, user_message, reply_turn.id))
+            reply_turn.write = task
+        _track_task(task)
         _pending_session_writes[sid] = task
         return task
 
@@ -1028,6 +1039,7 @@ async def stream_orchestrator_chat(
                             "ok": False,
                             "error": "llm_error",
                             "message": f"AI stream interrupted: {exc}",
+                            "timed_out": isinstance(exc, httpx.TimeoutException),
                         })
                         if text_in_this_round:
                             with contextlib.suppress(Exception):
@@ -1051,6 +1063,7 @@ async def stream_orchestrator_chat(
                         "ok": False,
                         "error": "llm_error",
                         "message": f"AI service timed out or connection failed: {exc}",
+                        "timed_out": isinstance(exc, httpx.TimeoutException),
                     })
                     return
 
@@ -1112,6 +1125,7 @@ async def stream_orchestrator_chat(
                             "ok": False,
                             "error": "llm_error",
                             "message": f"AI service timed out or connection failed: {exc}",
+                            "timed_out": isinstance(exc, httpx.TimeoutException),
                         })
                         return
                     await asyncio.sleep(1.0)

@@ -1,4 +1,5 @@
 """Bot Manager's visit-scoped live view and reply alerts."""
+import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
@@ -11,13 +12,19 @@ from postgrest import SyncPostgrestClient
 from maneki import api
 from maneki.main import app
 from maneki.services import table_overview
-from maneki.services.conversations import REPLY_FAILURE_EVENT, save_message
+from maneki.services.conversations import (
+    REPLY_FAILURE_EVENT,
+    REPLY_TURN_EVENT,
+    finish_reply_turn,
+    save_message,
+    save_reply_turn,
+)
 from maneki.staff_api import Staff, staff_identity
 from tests.conftest import FakeSupabase
 
 
 def test_bot_tables_keep_visits_separate_and_signal_current_attention(monkeypatch: pytest.MonkeyPatch) -> None:
-    tenant, first, earlier, waiting, failing, fresh = (str(uuid4()) for _ in range(6))
+    tenant, first, earlier, waiting, failing, fresh, timeout = (str(uuid4()) for _ in range(7))
     now = datetime.now(UTC)
     recent = (now - timedelta(minutes=3)).isoformat()
     older = (now - timedelta(hours=1)).isoformat()
@@ -39,7 +46,14 @@ def test_bot_tables_keep_visits_separate_and_signal_current_attention(monkeypatc
             event("tool", "internal marker", tool=REPLY_FAILURE_EVENT), event("user", "Show me the menu"),
         ]),
         visit(fresh, 10, [event("user", "Just sent", now.isoformat())]),
+        visit(timeout, 11, [
+            event("assistant", "An earlier turn completed late", now.isoformat()),
+            event("user", "Can I have more tea?"),
+        ]),
     ]
+    current[1]["chat"]["turns"] = [{"created_at": recent, "content": "responding"}]
+    current[3]["chat"]["turns"] = [{"created_at": now.isoformat(), "content": "responding"}]
+    current[4]["chat"]["turns"] = [{"created_at": recent, "content": "timed_out"}]
     previous = visit(earlier, 7, [event("assistant", "Earlier reply", older)], started=older)
     checked = []
 
@@ -53,6 +67,8 @@ def test_bot_tables_keep_visits_separate_and_signal_current_attention(monkeypatc
             assert params["chat.restaurant_id"] == "eq." + tenant
             assert params["chat.messages.limit"] == "2"
             assert REPLY_FAILURE_EVENT in params["chat.messages.or"]
+            assert params["chat.turns.tool_name"] == "eq." + REPLY_TURN_EVENT
+            assert params["chat.turns.limit"] == "1"
             if "id" in params:
                 assert params["id"] == f"in.({earlier})"
                 return httpx.Response(200, json=[previous])
@@ -88,9 +104,12 @@ def test_bot_tables_keep_visits_separate_and_signal_current_attention(monkeypatc
     assert rows[earlier]["stage"] == "bill_requested" and rows[earlier]["ready_rounds"] == 1
     assert rows[earlier]["last_message"]["content"] == "Earlier reply"
     assert rows[waiting]["attention"][0]["kind"] == "waiting_for_reply"
+    assert rows[waiting]["waiter_status"]["state"] == "responding"
     assert rows[failing]["attention"][0]["kind"] == "reply_failed"
     assert rows[failing]["last_message"]["content"] == "Show me the menu"
     assert rows[fresh]["attention"] == []
+    assert rows[fresh]["waiter_status"]["state"] == "responding"
+    assert rows[timeout]["attention"][0]["kind"] == "reply_timed_out"
     assert "payment_method" not in response.text and "total_amount" not in response.text
 
 
@@ -131,3 +150,49 @@ def test_reply_failure_is_recorded_and_transcripts_are_scoped(
     staff.role = "kds"
     assert client.get(path).status_code == 403
     assert client.get("/staff/bot-tables").status_code == 403
+
+
+def test_chat_records_reply_outcome_without_showing_internal_status(
+    fake_db: FakeSupabase, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant = uuid4()
+    fake_db.seed("restaurant_tables", [{
+        "id": str(uuid4()), "restaurant_id": str(tenant), "table_number": 3, "is_active": True,
+    }])
+    client = TestClient(app)
+    dining = client.post("/sessions", json={"restaurant_id": str(tenant), "table_number": 3, "guest": True}).json()
+    sid = dining["session_id"]
+    auth = {"Authorization": "Bearer " + dining["session_token"]}
+
+    # The direct confirm guidance path completes without calling the model.
+    success = client.post(f"/sessions/{sid}/chat", headers=auth, json={"message": "Confirm my order"})
+    assert "event: done" in success.text
+    rows = fake_db.table("messages").select("*").eq("tool_name", REPLY_TURN_EVENT).execute().data
+    assert [row["content"] for row in rows] == ["replied"]
+
+    async def timeout(*, session_id, restaurant_id, user_message, reply_turn, **_):
+        reply_turn.write = asyncio.create_task(asyncio.to_thread(
+            save_reply_turn, session_id, restaurant_id, user_message, reply_turn.id,
+        ))
+        await reply_turn.write
+        markers = fake_db.table("messages").select("*").eq("id", str(reply_turn.id)).execute().data
+        assert markers[0]["content"] == "responding"
+        yield 'event: error\ndata: {"error":"llm_error","timed_out":true}\n\n'
+
+    monkeypatch.setattr(api, "stream_orchestrator_chat", timeout)
+    failed = client.post(f"/sessions/{sid}/chat", headers=auth, json={"message": "Show me the menu"})
+    assert "event: error" in failed.text
+    rows = fake_db.table("messages").select("*").eq("tool_name", REPLY_TURN_EVENT).execute().data
+    assert [row["content"] for row in rows] == ["replied", "timed_out"]
+    history = client.get(f"/sessions/{sid}/messages", headers=auth).json()["messages"]
+    assert [row["role"] for row in history] == ["user", "assistant", "user"]
+
+
+def test_late_completion_updates_only_the_matching_waiter_turn(fake_db: FakeSupabase) -> None:
+    sid, rid, earlier, newer = (uuid4() for _ in range(4))
+    conversation = save_reply_turn(sid, rid, "First question", earlier)
+    assert save_reply_turn(sid, rid, "Follow-up", newer) == conversation
+    finish_reply_turn(conversation, earlier, "failed")
+    finish_reply_turn(conversation, earlier, "replied")
+    rows = fake_db.table("messages").select("*").eq("tool_name", REPLY_TURN_EVENT).execute().data
+    assert {row["id"]: row["content"] for row in rows} == {str(earlier): "failed", str(newer): "responding"}

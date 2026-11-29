@@ -20,6 +20,7 @@ POST /orders/{id}/mark-billed additionally requires ``X-Admin-Key``.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from collections.abc import AsyncGenerator
@@ -45,7 +46,14 @@ from maneki.models import Session, ok
 from maneki.orchestrator import stream_orchestrator_chat
 from maneki.rate_limit import get_chat_rate_limit_key, limiter
 from maneki.services.bots import character_for_table
-from maneki.services.conversations import REPLY_FAILURE_EVENT, load_messages, save_message
+from maneki.services.conversations import (
+    REPLY_FAILURE_EVENT,
+    ReplyOutcome,
+    ReplyTurn,
+    finish_reply_turn,
+    load_messages,
+    save_message,
+)
 from maneki.services.customers import invalidate_customer_profile, normalize_phone
 from maneki.services.drafts import (
     clear_draft,
@@ -344,6 +352,7 @@ async def session_chat_endpoint(
     Emits token events, draft events on cart changes, and done event upon completion.
     """
     session = await asyncio.to_thread(_verify_session_access, id, authorization)
+    reply_turn = ReplyTurn()
     generator = stream_orchestrator_chat(
         session_id=session.id,
         restaurant_id=session.restaurant_id,
@@ -351,10 +360,11 @@ async def session_chat_endpoint(
         customer_id=session.customer_id,
         character=session.character,
         user_message=payload.message,
+        reply_turn=reply_turn,
         **({"draft_id": payload.draft_id} if payload.draft_id else {}),
     )
     return StreamingResponse(
-        _observe_chat_errors(generator, session),
+        _observe_chat_reply(generator, session, reply_turn),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -364,25 +374,36 @@ async def session_chat_endpoint(
     )
 
 
-async def _observe_chat_errors(chat: AsyncGenerator[str, None], session: Session) -> AsyncGenerator[str, None]:
-    failed = False
+async def _observe_chat_reply(
+    chat: AsyncGenerator[str, None], session: Session, turn: ReplyTurn,
+) -> AsyncGenerator[str, None]:
+    outcome: ReplyOutcome | None = None
     try:
         async with aclosing(chat):
             async for event in chat:
-                failed = failed or event.startswith("event: error\n")
+                if event.startswith("event: error\n"):
+                    data = json.loads(event.partition("\ndata: ")[2])
+                    outcome = "timed_out" if data.get("timed_out") is True else "failed"
+                elif event.startswith("event: done\n"):
+                    outcome = "replied"
                 yield event
     except Exception:
-        failed = True
+        if outcome is None:
+            outcome = "failed"
         raise
     finally:
-        if failed:
+        if outcome is not None:
             try:
-                await asyncio.to_thread(
-                    save_message, session.id, session.restaurant_id, "tool", "Waiter reply failed.",
-                    tool_name=REPLY_FAILURE_EVENT,
-                )
+                if turn.write is not None:
+                    conversation_id = await asyncio.shield(turn.write)
+                    await asyncio.to_thread(finish_reply_turn, conversation_id, turn.id, outcome)
+                elif outcome != "replied":
+                    await asyncio.to_thread(
+                        save_message, session.id, session.restaurant_id, "tool", outcome,
+                        tool_name=REPLY_FAILURE_EVENT,
+                    )
             except Exception:
-                logger.warning("Could not record waiter reply failure", exc_info=True)
+                logger.warning("Could not record waiter reply status", exc_info=True)
 
 
 # ── Orders ────────────────────────────────────────────────────────────────────

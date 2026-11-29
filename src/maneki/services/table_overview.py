@@ -12,12 +12,15 @@ from postgrest import SyncSelectRequestBuilder
 
 from maneki.config import get_settings
 from maneki.db import get_db
-from maneki.services.conversations import REPLY_FAILURE_EVENT, TABLE_CHAT_HOURS
+from maneki.services.conversations import REPLY_FAILURE_EVENT, REPLY_TURN_EVENT, TABLE_CHAT_HOURS
 
 ACTIVITY_MINUTES = 20
 REPLY_WAIT_SECONDS = 60
 UNPAID_STATUSES = ["pending", "preparing", "ready", "delivered"]
-CHAT_COLUMNS = "chat:conversations(messages!inner(id,role,content,tool_name,created_at))"
+CHAT_COLUMNS = (
+    "chat:conversations(messages!inner(id,role,content,tool_name,created_at),"
+    "turns:messages(id,content,created_at))"
+)
 
 
 @dataclass
@@ -32,6 +35,7 @@ class Visit:
     expires_at: datetime | None = None
     character: str | None = None
     chat_events: list[dict[str, Any]] = field(default_factory=list)
+    reply_turn: dict[str, Any] | None = None
 
     def record_activity(self, value: str | None) -> None:
         if value:
@@ -105,6 +109,11 @@ def _with_chat(
         .order("created_at", desc=True, foreign_table="chat.messages")
         .order("id", desc=True, foreign_table="chat.messages")
         .limit(2, foreign_table="chat.messages")
+        .eq("chat.turns.role", "tool").eq("chat.turns.tool_name", REPLY_TURN_EVENT)
+        .gte("chat.turns.created_at", since)
+        .order("created_at", desc=True, foreign_table="chat.turns")
+        .order("id", desc=True, foreign_table="chat.turns")
+        .limit(1, foreign_table="chat.turns")
     )
 
 
@@ -119,6 +128,8 @@ def _record_session(visit: Visit, session: dict[str, Any]) -> None:
         chat = chat[0] if chat else None
     if chat:
         visit.chat_events = chat["messages"]
+        turns = chat.get("turns") or []
+        visit.reply_turn = turns[0] if turns else None
         for message in visit.chat_events:
             visit.record_activity(message["created_at"])
 
@@ -231,6 +242,31 @@ def load_table_overview(restaurant_id: UUID) -> dict[str, Any]:
     return {"as_of": now, "activity_minutes": ACTIVITY_MINUTES, "tables": tables}
 
 
+def _waiter_status(visit: Visit, now: datetime) -> dict[str, str] | None:
+    if not visit.chat_events or not visit.expires_at or visit.expires_at <= now:
+        return None
+
+    latest = visit.chat_events[0]
+    sent_at = datetime.fromisoformat(latest["created_at"])
+    turn = visit.reply_turn
+    if turn:
+        started_at = datetime.fromisoformat(turn["created_at"])
+        # An assistant message may finish an older request. New guest input and
+        # failures before a turn could be created can supersede a tracked turn.
+        if (latest["role"] == "assistant" or sent_at <= started_at) and (
+            started_at >= now - timedelta(minutes=ACTIVITY_MINUTES)
+        ):
+            return {"state": turn["content"], "since": turn["created_at"]}
+
+    if sent_at < now - timedelta(minutes=ACTIVITY_MINUTES):
+        return None
+    if latest["tool_name"] == REPLY_FAILURE_EVENT:
+        status = "timed_out" if latest["content"] == "timed_out" else "failed"
+    else:
+        status = "waiting" if latest["role"] == "user" else "replied"
+    return {"state": status, "since": latest["created_at"]}
+
+
 def _bot_visit(key: str, visit: Visit, now: datetime) -> dict[str, Any]:
     orders = [order["status"] for order in visit.orders]
     kitchen = sum(status in ("pending", "preparing") for status in orders)
@@ -247,14 +283,14 @@ def _bot_visit(key: str, visit: Visit, now: datetime) -> dict[str, Any]:
         {"kind": "staff_request", "status": request["status"], "since": request["created_at"]}
         for request in visit.requests if request["kind"] == "staff"
     ]
-    if visit.chat_events and visit.expires_at and visit.expires_at > now:
-        latest = visit.chat_events[0]
-        sent_at = datetime.fromisoformat(latest["created_at"])
-        if sent_at >= now - timedelta(minutes=ACTIVITY_MINUTES):
-            if latest["tool_name"] == REPLY_FAILURE_EVENT:
-                attention.append({"kind": "reply_failed", "since": latest["created_at"]})
-            elif latest["role"] == "user" and (now - sent_at).total_seconds() >= REPLY_WAIT_SECONDS:
-                attention.append({"kind": "waiting_for_reply", "since": latest["created_at"]})
+    waiter = _waiter_status(visit, now)
+    if waiter:
+        state = waiter["state"]
+        since = waiter["since"]
+        if state in ("timed_out", "failed"):
+            attention.append({"kind": f"reply_{state}", "since": since})
+        if state in ("responding", "waiting") and (now - datetime.fromisoformat(since)).total_seconds() >= REPLY_WAIT_SECONDS:
+            attention.append({"kind": "waiting_for_reply", "since": since})
 
     visible = next((message for message in visit.chat_events if message["role"] in ("user", "assistant")), None)
     message = (
@@ -273,6 +309,7 @@ def _bot_visit(key: str, visit: Visit, now: datetime) -> dict[str, Any]:
         "served_rounds": served,
         "bill_status": bill,
         "last_message": message,
+        "waiter_status": waiter,
         "attention": attention,
     }
 

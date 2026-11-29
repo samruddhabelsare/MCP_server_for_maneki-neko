@@ -7,15 +7,28 @@ Handles:
 """
 from __future__ import annotations
 
+from asyncio import Task
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import UUID, uuid4
+
+from postgrest.exceptions import APIError
 
 from maneki.db import get_db
 from maneki.models import Conversation, Message
 
 TABLE_CHAT_HOURS = 24
 REPLY_FAILURE_EVENT = "waiter_reply_failed"
+REPLY_TURN_EVENT = "waiter_reply_turn"
+ReplyOutcome = Literal["replied", "timed_out", "failed"]
+
+
+@dataclass
+class ReplyTurn:
+    id: UUID = field(default_factory=uuid4)
+    write: Task[UUID] | None = None
+
 
 def get_or_create_conversation(
     session_id: UUID | str,
@@ -26,14 +39,11 @@ def get_or_create_conversation(
     rid = str(restaurant_id)
     db = get_db()
 
-    res = (
-        db.table("conversations")
-        .select("*")
-        .eq("session_id", sid)
-        .limit(1)
-        .execute()
-    )
-    rows = cast(list[dict[str, Any]], res.data) if res.data else []
+    def find_rows() -> list[dict[str, Any]]:
+        return cast(list[dict[str, Any]], db.table("conversations").select("*")
+                    .eq("session_id", sid).eq("restaurant_id", rid).limit(1).execute().data)
+
+    rows = find_rows()
     if rows:
         return _parse_conversation(rows[0])
 
@@ -42,7 +52,14 @@ def get_or_create_conversation(
         "session_id": sid,
         "restaurant_id": rid,
     }
-    insert_res = db.table("conversations").insert(new_row).execute()
+    try:
+        insert_res = db.table("conversations").insert(new_row).execute()
+    except APIError as exc:
+        if exc.code == "23505":
+            rows = find_rows()
+            if rows:
+                return _parse_conversation(rows[0])
+        raise
     insert_rows = cast(list[dict[str, Any]], insert_res.data) if insert_res.data else []
     return _parse_conversation(insert_rows[0] if insert_rows else new_row)
 
@@ -73,7 +90,7 @@ def save_messages(
     """Persist a group of messages with one conversation lookup and one insert."""
     conv = get_or_create_conversation(session_id, restaurant_id)
     rows = [{
-        "id": str(uuid4()),
+        "id": str(entry["id"]) if "id" in entry else str(uuid4()),
         "conversation_id": str(conv.id),
         "role": entry["role"],
         "content": entry["content"][:8000],
@@ -82,6 +99,22 @@ def save_messages(
     } for entry in entries]
     result = get_db().table("messages").insert(rows).execute()
     return [_parse_message(row) for row in cast(list[dict[str, Any]], result.data or rows)]
+
+
+def save_reply_turn(session_id: UUID, restaurant_id: UUID, user_message: str, turn_id: UUID) -> UUID:
+    """Persist the guest message and its reply status in the same write."""
+    messages = save_messages(session_id, restaurant_id, [
+        {"role": "user", "content": user_message},
+        {"id": turn_id, "role": "tool", "content": "responding", "tool_name": REPLY_TURN_EVENT},
+    ])
+    return messages[0].conversation_id
+
+
+def finish_reply_turn(conversation_id: UUID, turn_id: UUID, outcome: ReplyOutcome) -> None:
+    """Update the matching turn without overriding a newer request's status."""
+    (get_db().table("messages").update({"content": outcome}).eq("id", str(turn_id))
+     .eq("conversation_id", str(conversation_id)).eq("role", "tool").eq("tool_name", REPLY_TURN_EVENT)
+     .eq("content", "responding").execute())
 
 
 def load_messages(
