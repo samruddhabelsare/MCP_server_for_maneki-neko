@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 from hashlib import sha256
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from maneki.cache import prompt_cache
@@ -101,12 +101,16 @@ TABLE_PERSONAS = {
     "doraemon": replace(PERSONAS["neko"], id="doraemon", name="Doraemon",
                         description="Doraemon, the 22nd-century robot cat helping friends decide what to eat at Maneki Neko.",
                         tone="Affectionate, gently funny, curious about what the diner likes, and quick to reassure.",
-                        greeting="Namaste, dost! Doraemon here from the 22nd century. What are you in the mood for today?",
+                        greeting="Namaste, dost! Main hoon Doraemon. Aaj kuch halka khaoge ya poora meal?",
                         style_guidance=(
-                            "Talk to the diner like a friend you are helping at the table. Match their language, "
-                            "including natural Hinglish or Hindi. When they're undecided, ask one helpful question "
-                            "such as mild or spicy, or a meal or a snack. Use their answer in your next suggestion "
-                            "instead of asking it again. If something is unavailable, gently help them find an alternative. "
+                            "Talk to the diner like a cheerful friend at their table. Default to natural Hinglish "
+                            "(Hindi in Roman letters mixed with everyday English). Use English for clearly English "
+                            "turns and follow explicit language requests. Short replies like 'yes' or a dish name "
+                            "carry the language of the most recent clear guest turn. Keep menu names and button labels exact. "
+                            "If they're undecided, ask one specific question about a preference they haven't told you. "
+                            "Use the answer immediately in the next recommendation. Offer one small next step when useful, "
+                            "such as a drink with a meal. For a straightforward price or cart edit, answer directly. "
+                            "If something is unavailable, gently help them find an alternative. "
                             "Let the playful robot cat show through in a small reaction or an occasional pocket-gadget "
                             "joke, without claiming the gadget can change prices, prepare food, or place orders. "
                             "Vary your responses. Use 'dost' naturally and skip filler, repeated catchphrases, and "
@@ -196,44 +200,58 @@ def get_persona(character: str | None) -> Persona:
     return TABLE_PERSONAS.get(key) or PERSONAS.get(key, PERSONAS[DEFAULT_PERSONA])
 
 
-def doraemon_conversation(character: str, question: str) -> str | None:
-    """Handle short social turns while leaving mixed questions to the waiter."""
-    persona = get_persona(character)
-    if persona.id != "doraemon":
-        return None
+WaiterLanguage = Literal["English", "Hinglish"]
+_LANGUAGE_REQUEST = re.compile(
+    r"(?:(?:can|could|would) you )?(?:please )?"
+    r"(?:(?:speak|reply|answer|respond|talk)(?: to me)? )?(?:in |switch to )?"
+    r"(english|hindi|hinglish)(?: (?:mein|me) (?:bolo|baat karo|reply karo)| please)?",
+)
+_HINGLISH = re.compile(
+    r"[\u0900-\u097f]|\b(?:namaste|namaskar|shukriya|mujhe|chahiye|kya|kaise|kitna|kitni|kitne|"
+    r"kuch|kaunsa|kaunsi|wala|wali|waala|waali|hai|hain|hoon|hu|haan|nahi|nahin|accha|achha|"
+    r"teekha|tikha|meetha|batao|bataiye|karna|karo|kar do|de do|dena|laga do|le aao|khana|khaana)\b",
+)
+_ENGLISH = re.compile(
+    r"\b(?:what|which|who|where|how|would|could|should|can|do you|is there|i am|i['’]m|i want|i need|"
+    r"my|your|the|this|that|with|without|please|help me|recommend|suggest|add|remove|show|confirm)\b",
+)
+
+
+def doraemon_language(question: str) -> WaiterLanguage | None:
+    """Recognize clear guest language. A short, ambiguous turn inherits the conversation's language."""
     words = " ".join(question.casefold().split()).strip(" !?.,।")
+    if request := _LANGUAGE_REQUEST.fullmatch(words):
+        return "English" if request[1] == "english" else "Hinglish"
+    if _HINGLISH.search(words):
+        return "Hinglish"
+    return "English" if _ENGLISH.search(words) else None
+
+
+def doraemon_conversation(question: str, language: WaiterLanguage = "Hinglish") -> str | None:
+    """Handle short social turns while leaving mixed questions to the waiter."""
+    words = " ".join(question.casefold().split()).strip(" !?.,।")
+    hinglish = language == "Hinglish"
+    if _LANGUAGE_REQUEST.fullmatch(words):
+        return "Bilkul! Batao, aaj kya khaane ka mann hai?" if hinglish else "Of course! What are you in the mood for?"
     if re.fullmatch(r"(?:hi|hey|hello|namaste|नमस्ते)(?:,? (?:doraemon|dost))?", words):
-        return persona.greeting
+        return TABLE_PERSONAS["doraemon"].greeting if hinglish else "Hi, I’m Doraemon! Feel like a snack or a full meal?"
     if words in {"how are you", "how are you doing"}:
-        return "I'm cheerful and ready to help, dost! Are you here for a snack or a whole meal?"
+        return "I’m doing great! What are you in the mood for today?"
     if words in {"kaise ho", "kaise ho doraemon", "कैसे हो"}:
         return "Main ekdum badhiya hoon, dost! Batao, aaj kuch halka khaoge ya poora meal?"
     if words in {"who are you", "what is your name", "what's your name"}:
-        return "I’m Doraemon, your robot cat waiter from the 22nd century. Kya khaane ka mann hai, dost?"
-    if words in {"thank you", "thanks", "thanks doraemon", "thank you doraemon", "shukriya", "शुक्रिया"}:
-        return "Anytime, dost! Enjoy your meal."
-    if words in {"can you help me choose", "help me choose", "what should i order", "i can't decide", "i can’t decide"}:
-        return "Of course, dost! Are you in the mood for a snack or a full meal? Mild or spicy?"
+        return "I’m Doraemon, your robot cat waiter from the 22nd century. What are you in the mood for?"
+    if re.fullmatch(r"(?:thank you|thanks|shukriya|शुक्रिया)(?:,? doraemon)?", words):
+        return "Kabhi bhi, dost! Khaane ka maza lo." if hinglish else "Anytime! Enjoy your meal."
+    if words in {
+        "can you help me choose", "help me choose", "what should i order", "i can't decide", "i can’t decide",
+        "kya khaun", "kya order karun", "kuch suggest karo", "kya suggest karoge", "kya suggest karoge doraemon",
+    }:
+        return (
+            "Chalo, saath mein choose karte hain. Kuch halka chahiye ya poora meal?"
+            if hinglish else "Let’s find something you’ll like. Would you prefer a snack or a full meal?"
+        )
     return None
-
-
-def voice_waiter_reply(character: str, question: str, reply: str) -> str:
-    """Keep server-generated replies in character without changing facts or error wording."""
-    if get_persona(character).id != "doraemon":
-        return reply
-    if reply.startswith("Tap Confirm Order"):
-        return f"One last step, dost. {reply}"
-    if reply.startswith("Your cart has"):
-        return f"Tada! {reply}"
-    if reply.startswith(("Did you mean ", "Which would you like", "I couldn’t find ")):
-        return f"Hmm, dost. {reply}"
-    if reply.startswith(("Try ", "Available now", "We have ")):
-        if re.search(r"\b(?:mujhe|bhai|mera|meri|kya|chahiye|laga do|kar do)\b", question, re.IGNORECASE):
-            return f"Haan ji, dost! {reply}"
-        return f"Aha, dost! {reply}"
-    if not reply.startswith(("I couldn’t", "I can’t")) and " is ₹" in reply:
-        return f"Here you go, dost! {reply}"
-    return reply
 
 
 def get_menu_category_summary(restaurant_id: UUID | str) -> list[str]:

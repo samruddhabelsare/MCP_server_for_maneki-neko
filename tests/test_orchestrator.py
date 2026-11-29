@@ -630,22 +630,33 @@ async def test_verified_showcase_answers_and_multi_item_cart(
 
     greeting = await ask("Hi, Doraemon!")
     assert "Namaste, dost!" in greeting and "event: draft" not in greeting
+    assert "Main ekdum badhiya hoon" in await ask("Kaise ho?")
+    assert "I’m doing great" in await ask("How are you?")
+    assert "Enjoy your meal." in await ask("Thanks, Doraemon!")
+    assert "Batao" in await ask("Hinglish mein bolo")
+    assert "Khaane ka maza lo" in await ask("Thanks!")
+    assert "Of course!" in await ask("Can you speak to me in English?")
     deciding = await ask("Can you help me choose?")
     assert "snack or a full meal" in deciding and "event: draft" not in deciding
+    assert "Kuch halka chahiye ya poora meal?" in await ask("Kya khaun?")
+    snack_hinglish = await ask("Kuch halka aur mild chahiye")
+    assert "Veg Sandwich (₹90.00) try kar sakte ho" in snack_hinglish and "Chilli Bites" not in snack_hinglish
     snack = await ask("Mild and vegetarian, please. Just a light snack.")
     assert "Veg Sandwich at ₹90.00" in snack and "Chilli Bites" not in snack and "event: draft" not in snack
     dessert = await ask("I’m in the mood for something sweet.")
     assert "Kheer at ₹70.00" in dessert and "event: draft" not in dessert
-    assert "Kheer at ₹70.00" in await ask("Kuch meetha?")
+    dessert_hinglish = await ask("Kuch meetha?")
+    assert "Kheer (₹70.00)" in dessert_hinglish and "try kar sakte ho" in dessert_hinglish
+    assert "Mango Lassi ka price ₹80.00 hai" in await ask("Mango Lassi kitne ki hai?")
     thanks = await ask("Thanks Doraemon!")
-    assert "Anytime, dost!" in thanks and "event: draft" not in thanks
+    assert "Khaane ka maza lo" in thanks and "event: draft" not in thanks
 
     recommendation = await ask(
         "Choose one main and one drink from Mix Veg Curry, Mango Lassi, and Fresh Lime Soda. Keep the total at or below ₹250."
     )
     assert "event: draft" not in recommendation
     assert "Mix Veg Curry" in recommendation and "Fresh Lime Soda" in recommendation and "₹240.00" in recommendation
-    assert "Aha, dost!" in recommendation
+    assert "Try Mix Veg Curry" in recommendation
 
     comparison = await ask(
         "Which combination is under ₹250: Mix Veg Curry with Fresh Lime Soda, or Mix Veg Curry with Mango Lassi?"
@@ -684,6 +695,11 @@ async def test_verified_showcase_answers_and_multi_item_cart(
     naan = next(item for item in get_current_draft(sid, rid).items if item.name == "Garlic Naan")
     assert naan.qty == 1 and naan.instructions == "no butter"
 
+    edits = await ask("Ek Mango Lassi laga do")
+    assert "Cart mein" in edits and "2 × Mango Lassi" in edits and "event: draft" in edits
+    confirmation = await ask("Mera order confirm kar do")
+    assert "Screen par Confirm Order tap karo" in confirmation and "event: draft" not in confirmation
+
 
 @pytest.mark.asyncio
 @respx.mock
@@ -714,6 +730,7 @@ async def test_read_only_model_cannot_mutate_and_unverified_claim_never_becomes_
     assert "add_item" not in {tool["function"]["name"] for tool in payload["tools"]}
     assert "YOU ARE: Doraemon" in payload["messages"][0]["content"]
     assert "22nd-century robot cat" in payload["messages"][0]["content"]
+    assert "REPLY LANGUAGE FOR THIS TURN: English" in payload["messages"][0]["content"]
 
     reply = await ask("Add the usual to my cart.")
     assert "Your cart is unchanged" in reply and "2 Chicken Ramen" not in reply

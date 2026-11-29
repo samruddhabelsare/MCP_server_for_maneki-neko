@@ -35,7 +35,7 @@ import httpx
 from maneki.circuit_breaker import AsyncCircuitBreaker, CircuitBreakerError
 from maneki.config import get_settings
 from maneki.errors import ManekiError, ValidationError
-from maneki.models import SessionContext
+from maneki.models import Message, SessionContext
 from maneki.services.cart_intent import (
     allowed_cart_tools,
     catalog_adds,
@@ -76,7 +76,13 @@ from maneki.services.menu import (
     search_menu as svc_search_menu,
 )
 from maneki.services.orders import get_customer_order_history, get_latest_active_order
-from maneki.services.personas import build_system_prompt, doraemon_conversation, voice_waiter_reply
+from maneki.services.personas import (
+    WaiterLanguage,
+    build_system_prompt,
+    doraemon_conversation,
+    doraemon_language,
+    get_persona,
+)
 from maneki.services.recommend import recommend_dishes as svc_recommend_dishes
 from maneki.services.waiter_menu import grounded_menu_reply, is_grounded_menu_request
 
@@ -86,8 +92,9 @@ timing_logger = logging.getLogger("maneki.timing")
 MAX_TOOL_ITERATIONS = 5
 
 CONFIRM_ONLY = re.compile(
-    r"(?:(?:yes|okay|ok|please)\s+)*(?:confirm|place|submit|send)(?: and (?:confirm|place))?\s+"
-    r"(?:(?:my|the|our|this)\s+)?order(?:\s+to (?:the )?kitchen)?(?:\s+(?:please|now|right now))*[.!?]*",
+    r"(?:(?:(?:yes|okay|ok|please)\s+)*(?:confirm|place|submit|send)(?: and (?:confirm|place))?\s+"
+    r"(?:(?:my|the|our|this)\s+)?order(?:\s+to (?:the )?kitchen)?(?:\s+(?:please|now|right now))*"
+    r"|(?:mera )?order (?:confirm|place|submit) kar do)[.!?]*",
     re.IGNORECASE,
 )
 
@@ -341,7 +348,8 @@ CUSTOMER_TOOLS: list[dict[str, Any]] = [
 
 DRAFT_MUTATING_TOOLS = {"add_item", "remove_item", "set_quantity", "clear_order"}
 UNVERIFIED_CART_CLAIM = re.compile(
-    r"\b(?:i(?:'ve| have)? (?:just )?(?:added|removed|updated|cleared)|(?:has been|is now) (?:added|removed|updated))\b",
+    r"\b(?:i(?:'ve| have)? (?:just )?(?:added|removed|updated|cleared)|(?:has been|is now) (?:added|removed|updated)"
+    r"|(?:add|remove|update|clear) (?:kar diya|kar di|kar diye|ho gaya|ho gayi|ho gaye))\b",
     re.IGNORECASE,
 )
 
@@ -792,16 +800,57 @@ async def stream_orchestrator_chat(
         _pending_session_writes[sid] = task
         return task
 
-    local_reply = doraemon_conversation(character, user_message)
+    is_doraemon = get_persona(character).id == "doraemon"
+    language = doraemon_language(user_message) if is_doraemon else None
+    history: list[Message] | None = None
+    history_was_cleared = False
+
+    async def load_history() -> list[Message]:
+        nonlocal history, history_was_cleared
+        if history is None:
+            try:
+                history = await asyncio.to_thread(
+                    load_messages, sid, rid, cfg.history_messages, roles=("user", "assistant"),
+                )
+            except Exception:
+                logger.warning("Could not load recent conversation", exc_info=True)
+                history = []
+            if cfg.inactivity_timeout_minutes > 0:
+                last_ts = next((msg.created_at for msg in reversed(history) if msg.created_at), None)
+                cutoff = datetime.now(UTC) - timedelta(minutes=cfg.inactivity_timeout_minutes)
+                if last_ts is not None and (last_ts if last_ts.tzinfo else last_ts.replace(tzinfo=UTC)) < cutoff:
+                    history = []
+                    history_was_cleared = True
+        return history
+
+    def recent_language(past: list[Message]) -> WaiterLanguage:
+        return next(
+            (lang for msg in reversed(past) if msg.role == "user" and (lang := doraemon_language(msg.content))),
+            "Hinglish",
+        )
+
+    async def prefers_hinglish() -> bool:
+        nonlocal language
+        if is_doraemon and language is None:
+            language = recent_language(await load_history())
+        return language == "Hinglish"
+
+    local_reply = doraemon_conversation(user_message, language or "Hinglish") if is_doraemon else None
     local_draft: dict[str, Any] | None = None
     local_tools: list[tuple[str, dict[str, Any]]] = []
     menu_catalog = None
     permitted = allowed_cart_tools(user_message)
     route = "model"
     if local_reply is not None:
+        if language is None and not await prefers_hinglish():
+            local_reply = doraemon_conversation(user_message, "English")
         route = "persona_conversation"
     elif CONFIRM_ONLY.fullmatch(" ".join(user_message.split())):
-        local_reply = "Tap Confirm Order on your screen when you’re ready to send your cart to the kitchen."
+        local_reply = (
+            "Kitchen ko order bhejne ke liye ready ho? Screen par Confirm Order tap karo."
+            if await prefers_hinglish()
+            else "Tap Confirm Order on your screen when you’re ready to send your cart to the kitchen."
+        )
         route = "confirm_guidance"
     elif permitted or is_grounded_menu_request(user_message):
         try:
@@ -809,7 +858,7 @@ async def stream_orchestrator_chat(
         except Exception:
             logger.warning("Could not load menu for direct waiter routing", exc_info=True)
         if not permitted:
-            local_reply = grounded_menu_reply(user_message, menu_catalog or [])
+            local_reply = grounded_menu_reply(user_message, menu_catalog or [], hinglish=await prefers_hinglish())
             route = "verified_menu"
 
     if local_reply is None and permitted and menu_catalog is not None:
@@ -823,11 +872,20 @@ async def stream_orchestrator_chat(
             elif action == "add_item":
                 variants = [item.name for item in menu_catalog if args["name"] in item.name.casefold()]
                 if len(variants) > 1:
-                    local_reply = f"Which would you like: {', '.join(variants[:5])}? I haven’t changed your cart."
+                    options = ", ".join(variants[:5])
+                    local_reply = (
+                        f"Inmein se kaunsa chahiye: {options}? Cart abhi jaisa tha waisa hi hai."
+                        if await prefers_hinglish()
+                        else f"Which would you like: {options}? I haven’t changed your cart."
+                    )
                     route = "clarify_cart"
 
         if "add_item" in permitted and not edits and is_item_list(user_message):
-            local_reply = "I couldn’t match every item. Please use the full names from your Menu tab. Your cart is unchanged."
+            local_reply = (
+                "Kuch items nahi mile. Menu tab se poore naam bata do. Cart abhi jaisa tha waisa hi hai."
+                if await prefers_hinglish()
+                else "I couldn’t match every item. Please use the full names from your Menu tab. Your cart is unchanged."
+            )
             route = "clarify_cart"
 
         if edits:
@@ -842,12 +900,13 @@ async def stream_orchestrator_chat(
                 local_draft = updated_draft
                 draft_id = UUID(updated_draft["draft_id"])
             if local_draft is not None:
-                errors.append(_describe_cart(local_draft))
+                errors.append(_describe_cart(local_draft, hinglish=await prefers_hinglish()))
             local_reply = " ".join(errors)
 
     if local_reply is not None:
-        local_reply = voice_waiter_reply(character, user_message, local_reply)
         started_write = start_user_write()
+        if history_was_cleared:
+            yield _format_sse("cleared", {"reason": "inactivity", "inactivity_timeout_minutes": cfg.inactivity_timeout_minutes})
         if local_draft is not None:
             yield _format_sse("draft", {"draft": local_draft})
         yield _format_sse("token", {"token": local_reply})
@@ -919,15 +978,8 @@ async def stream_orchestrator_chat(
             logger.warning("Could not load current cart context", exc_info=True)
             return None
 
-    async def _load_history_and_start_write() -> tuple[list[Any], asyncio.Task[Any]]:
-        try:
-            past = await asyncio.to_thread(
-                load_messages, sid, rid, cfg.history_messages, roles=("user", "assistant"),
-            )
-        except Exception:
-            logger.warning("Could not load recent conversation", exc_info=True)
-            past = []
-        return past, start_user_write()
+    async def _load_history_and_start_write() -> tuple[list[Message], asyncio.Task[Any]]:
+        return await load_history(), start_user_write()
 
     cust_profile, menu_items, current_draft, history_and_write = await asyncio.gather(
         _load_profile(),
@@ -941,33 +993,6 @@ async def stream_orchestrator_chat(
     setup_ms = round((time.monotonic() - t_setup_start) * 1000, 1)
     timing["setup_ms"] = setup_ms
 
-    # ── 3b. Inactivity check — drop stale history ────────────────────────────
-    # If the most recent message in this session is older than
-    # INACTIVITY_TIMEOUT_MINUTES, treat the conversation as expired and
-    # start fresh so the bot doesn't confuse a new visit with an old one.
-    history_was_cleared = False
-    if cfg.inactivity_timeout_minutes > 0 and past_msgs:
-        # Find the most recent message that has a created_at timestamp
-        last_ts: datetime | None = None
-        for m in reversed(past_msgs):
-            if m.created_at:
-                last_ts = m.created_at
-                break
-        if last_ts is not None:
-            # Ensure tz-aware comparison
-            if last_ts.tzinfo is None:
-                last_ts = last_ts.replace(tzinfo=UTC)
-            cutoff = datetime.now(UTC) - timedelta(minutes=cfg.inactivity_timeout_minutes)
-            if last_ts < cutoff:
-                logger.info(
-                    "Inactivity timeout: last message at %s, cutoff %s — clearing context for session %s",
-                    last_ts.isoformat(),
-                    cutoff.isoformat(),
-                    sid,
-                )
-                past_msgs = []
-                history_was_cleared = True
-
     # ── 4. Build system prompt (Phase 5 compact menu) ─────────────────────────
     sys_prompt = build_system_prompt(
         character=character,
@@ -977,6 +1002,13 @@ async def stream_orchestrator_chat(
         menu_items=menu_items,
         restaurant_id=rid,
     )
+    if is_doraemon:
+        if language is not None:
+            sys_prompt += f"\nREPLY LANGUAGE FOR THIS TURN: {language}. Use it throughout your spoken reply."
+        else:
+            sys_prompt += f"\nREPLY LANGUAGE FOR AN AMBIGUOUS TURN: {recent_language(past_msgs)}."
+            sys_prompt += " If the latest message is clearly in one language, match it instead."
+    hinglish = is_doraemon and (language or recent_language(past_msgs)) == "Hinglish"
 
     # ── 5. Build message chain ────────────────────────────────────────────────
     if current_draft is not None:
@@ -1223,12 +1255,15 @@ async def stream_orchestrator_chat(
         if not tool_calls_in_this_round:
             final_text_accumulated = text_in_this_round.strip()
             if permitted:
-                final_text_accumulated = voice_waiter_reply(
-                    character, user_message, "Your cart is unchanged. Which menu item and quantity would you like?",
+                final_text_accumulated = (
+                    "Cart abhi jaisa tha waisa hi hai. Kaunsa item chahiye aur kitne?"
+                    if hinglish else "Your cart is unchanged. Which menu item and quantity would you like?"
                 )
                 yield _format_sse("token", {"token": final_text_accumulated})
             elif UNVERIFIED_CART_CLAIM.search(final_text_accumulated):
-                final_text_accumulated = voice_waiter_reply(character, user_message, "Your cart is unchanged.")
+                final_text_accumulated = (
+                    "Cart abhi jaisa tha waisa hi hai." if hinglish else "Your cart is unchanged."
+                )
             break
 
         for index, call in enumerate(tool_calls_in_this_round):
@@ -1301,16 +1336,16 @@ async def stream_orchestrator_chat(
                 result.get("error") in {"internal_error", "tool_timeout"} for _, result, _, _ in results
             )
             if latest_draft is not None and not has_uncertain_result:
-                messages_to_diner.append(_describe_cart(latest_draft))
+                messages_to_diner.append(_describe_cart(latest_draft, hinglish=hinglish))
             final_text_accumulated = " ".join(dict.fromkeys(messages_to_diner))
             if final_text_accumulated:
-                final_text_accumulated = voice_waiter_reply(character, user_message, final_text_accumulated)
                 yield _format_sse("token", {"token": final_text_accumulated})
             break
 
     if not final_text_accumulated.strip():
-        final_text_accumulated = voice_waiter_reply(
-            character, user_message, "I couldn’t verify that request. Please check your cart or try asking again.",
+        final_text_accumulated = (
+            "Tumhari request verify nahi ho paayi. Cart check kar lo ya phir se poochho."
+            if hinglish else "I couldn’t verify that request. Please check your cart or try asking again."
         )
         yield _format_sse("token", {"token": final_text_accumulated})
 
@@ -1369,13 +1404,15 @@ async def stream_orchestrator_chat(
 
 
 
-def _describe_cart(draft: dict[str, Any]) -> str:
+def _describe_cart(draft: dict[str, Any], *, hinglish: bool = False) -> str:
     items = draft["items"]
     if not items:
-        return "Your cart is empty."
+        return "Tumhara cart khaali hai." if hinglish else "Your cart is empty."
     description = ", ".join(f"{item['qty']} × {item['name']}" for item in items[:3])
     if len(items) > 3:
-        description += f" and {len(items) - 3} more"
+        description += f" aur {len(items) - 3} items" if hinglish else f" and {len(items) - 3} more"
+    if hinglish:
+        return f"Cart mein {description} hai. Total ₹{draft['total']:.2f}. Ready ho toh Confirm Order tap karo."
     return f"Your cart has {description}. Total ₹{draft['total']:.2f}. Tap Confirm Order when you’re ready."
 
 
