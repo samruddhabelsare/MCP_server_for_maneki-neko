@@ -6,11 +6,12 @@ from __future__ import annotations
 
 import copy
 import os
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 from postgrest.exceptions import APIError
@@ -22,6 +23,7 @@ os.environ.setdefault("ADMIN_API_KEY", "test-admin-key")
 os.environ.setdefault("INTERNAL_MCP_TOKEN", "test-internal-token")
 
 from maneki.config import get_settings
+from maneki.rate_limit import limiter
 
 # ── Settings override ─────────────────────────────────────────────────────────
 
@@ -33,12 +35,15 @@ def override_settings(monkeypatch: pytest.MonkeyPatch) -> None:
         "SUPABASE_SERVICE_KEY": "test-service-key",
         "ADMIN_API_KEY": "test-admin-key",
         "INTERNAL_MCP_TOKEN": "test-internal-token",
+        "TABLE_PASSES_REQUIRED": "false",
+        "NVIDIA_API_KEY": "fixture-only-key",
     }
     for key, val in test_env.items():
         monkeypatch.setenv(key, val)
 
     # Clear lru_cache so each test gets fresh settings
     get_settings.cache_clear()
+    limiter.reset()
     yield
     get_settings.cache_clear()
 
@@ -63,6 +68,10 @@ class FakeQueryBuilder:
 
     def insert(self, data: dict[str, Any] | list[dict[str, Any]]) -> FakeQueryBuilder:
         rows = data if isinstance(data, list) else [data]
+        if self._table_name == "feedback":
+            existing = {row.get("order_id") for row in self._store}
+            if any(row.get("order_id") in existing for row in rows):
+                raise APIError({"code": "23505", "message": "duplicate feedback"})
         if self._table_name == "messages":
             now = datetime.now(UTC)
             latest = max((row["created_at"] for row in self._store), default=now.isoformat())
@@ -156,7 +165,58 @@ class FakeSupabase:
     def table(self, name: str) -> FakeQueryBuilder:
         return FakeQueryBuilder(self._tables[name], name)
 
-    def rpc(self, name: str, params: dict[str, Any] | None = None) -> FakeQueryBuilder:
+    def _report(self, name: str, params: dict[str, Any]) -> dict[str, Any]:
+        rid = params["p_restaurant_id"]
+        start = datetime.fromisoformat(params["p_start"]) if params.get("p_start") else datetime.min.replace(tzinfo=UTC)
+        end = datetime.fromisoformat(params["p_end"]) if params.get("p_end") else datetime.max.replace(tzinfo=UTC)
+
+        def in_range(row: dict[str, Any]) -> bool:
+            return start <= datetime.fromisoformat(row["created_at"]) < end
+
+        orders = [row for row in self._tables["orders"] if str(row.get("restaurant_id")) == rid]
+        if name == "report_feedback":
+            ids = {row["id"] for row in orders}
+            reviews = [row for row in self._tables["feedback"] if row["order_id"] in ids and in_range(row)]
+            ratings = [row["rating"] for row in reviews if row.get("rating")]
+            counts = {str(stars): ratings.count(stars) for stars in range(1, 6)}
+            comments = [row for row in sorted(reviews, key=lambda r: r["created_at"], reverse=True) if row.get("comment")][:10]
+            return {
+                "total_feedback": len(reviews), "total_reviews": len(reviews),
+                "average_rating": round(sum(ratings) / len(ratings), 2) if ratings else None,
+                "rating_breakdown": counts, "distribution": counts,
+                "recent_comments": [row["comment"] for row in comments], "detailed_comments": comments,
+            }
+
+        orders = [row for row in orders if in_range(row)]
+        billed = [row for row in orders if row["status"] == "billed"]
+        revenue = round(sum(float(row["total_amount"]) for row in billed), 2)
+        dishes: Counter[str] = Counter()
+        item_revenue: dict[str, float] = defaultdict(float)
+        dates: dict[str, dict[str, Any]] = {}
+        for row in orders:
+            date = datetime.fromisoformat(row["created_at"]).astimezone(ZoneInfo(params["p_timezone"])).date().isoformat()
+            entry = dates.setdefault(date, {"date": date, "orders": 0, "revenue": 0.0})
+            entry["orders"] += 1
+            if row["status"] == "billed":
+                entry["revenue"] += float(row["total_amount"])
+            if row["status"] != "cancelled":
+                for item in row["items"]:
+                    dishes[item["name"]] += item["qty"]
+                    item_revenue[item["name"]] += item["qty"] * item["price"]
+        return {
+            "total_orders": len(orders), "total_revenue": revenue,
+            "average_order_value": round(revenue / len(billed), 2) if billed else 0,
+            "top_items": [{"name": dish, "sold": qty, "quantity": qty, "revenue": round(item_revenue[dish], 2)}
+                          for dish, qty in dishes.most_common(10)],
+            "timeline": [dates[date] for date in sorted(dates)],
+            "orders_by_status": Counter(row["status"] for row in orders),
+        }
+
+    def rpc(self, name: str, params: dict[str, Any] | None = None) -> Any:
+        if name in ("report_sales", "report_feedback") and params:
+            query = MagicMock()
+            query.execute.return_value.data = self._report(name, params)
+            return query
         if name == "identify_dining_session" and params:
             session = next(row for row in self._tables["sessions"] if row["id"] == params["p_session_id"])
             phone = params["p_phone"]

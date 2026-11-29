@@ -22,13 +22,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import secrets
 import time
+from datetime import datetime
 from uuid import UUID
 
 from maneki.config import get_settings
-from maneki.errors import UnauthorizedError
-
-from datetime import datetime
+from maneki.errors import ForbiddenError, UnauthorizedError
 
 # Allow up to 30 seconds of clock skew past the token's own expiry
 _CLOCK_SKEW_S = 30
@@ -105,8 +105,8 @@ def verify_token(token: str | None) -> UUID:
 
     try:
         exp = int(exp_str)
-    except ValueError:
-        raise UnauthorizedError("Malformed session token")
+    except ValueError as exc:
+        raise UnauthorizedError("Malformed session token") from exc
 
     if time.time() > exp + _CLOCK_SKEW_S:
         raise UnauthorizedError("Session token has expired")
@@ -114,10 +114,30 @@ def verify_token(token: str | None) -> UUID:
     # Constant-time HMAC comparison (prevents timing attacks)
     payload = f"{sid_str}:{exp_str}"
     expected_sig = hmac.new(_secret(), payload.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected_sig):
+    if not sig.isascii() or not hmac.compare_digest(sig, expected_sig):
         raise UnauthorizedError("Invalid session token signature")
 
     try:
         return UUID(sid_str)
+    except ValueError as exc:
+        raise UnauthorizedError("Malformed session token") from exc
+
+
+def issue_table_pass(restaurant_id: UUID, table_number: int) -> tuple[str, int]:
+    expires = int(time.time()) + 600
+    payload = f"{restaurant_id}.{table_number}.{expires}.{secrets.token_hex(8)}"
+    signature = hmac.new(_secret(), f"table:{payload}".encode(), hashlib.sha256).hexdigest()
+    return f"{payload}.{signature}", expires
+
+
+def verify_table_pass(token: str, restaurant_id: UUID, table_number: int) -> None:
+    try:
+        restaurant, table, expires, _nonce, signature = token.split(".")
+        payload = token.rsplit(".", 1)[0]
+        expected = hmac.new(_secret(), f"table:{payload}".encode(), hashlib.sha256).hexdigest()
+        if (restaurant == str(restaurant_id) and int(table) == table_number and int(expires) > time.time()
+                and signature.isascii() and hmac.compare_digest(signature, expected)):
+            return
     except ValueError:
-        raise UnauthorizedError("Malformed session token")
+        pass
+    raise ForbiddenError("This table pass is invalid or expired. Ask staff for a new pass.")

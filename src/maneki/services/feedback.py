@@ -9,9 +9,11 @@ from datetime import datetime
 from typing import Any, cast
 from uuid import UUID, uuid4
 
+from postgrest.exceptions import APIError
+
 from maneki.config import get_settings
 from maneki.db import get_db
-from maneki.errors import ValidationError
+from maneki.errors import ManekiError, ValidationError
 from maneki.models import Feedback
 from maneki.services.orders import get_order
 
@@ -27,6 +29,8 @@ def submit_feedback(
 
     # Verify order exists
     order = get_order(order_id)
+    if order.status != "billed":
+        raise ManekiError("You can review this order after the bill is settled.", status=409, code="order_not_billed")
 
     cfg = get_settings()
     db = get_db()
@@ -38,7 +42,14 @@ def submit_feedback(
         "comment": comment[:500].strip() if comment else None,
     }
 
-    res = db.table(cfg.feedback_table).insert(row).execute()
+    try:
+        res = db.table(cfg.feedback_table).insert(row).execute()
+    except APIError as exc:
+        if exc.code != "23505":
+            raise
+        res = db.table(cfg.feedback_table).select("*").eq("order_id", str(order.id)).limit(1).execute()
+        if not res.data:
+            raise
     rows = cast(list[dict[str, Any]], res.data) if res.data else []
     data = rows[0] if rows else row
 

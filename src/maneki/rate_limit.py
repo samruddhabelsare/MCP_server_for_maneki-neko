@@ -1,7 +1,7 @@
 """Rate limiting configuration using slowapi.
 
 Handles:
-  1. Proxy-aware real client IP extraction via X-Forwarded-For (prevents Render proxy IP sharing).
+  1. Client IP resolved by the ASGI server's trusted proxy configuration.
   2. Session-keyed rate limiting for /sessions/{id}/chat (prevents restaurant Wi-Fi NAT shared buckets).
   3. Global 200/min per-IP rate limiting across the entire server.
 """
@@ -17,15 +17,7 @@ logger = logging.getLogger("maneki.rate_limit")
 
 
 def get_real_ip(request: Request) -> str:
-    """Extract real client IP taking X-Forwarded-For into account for Render/reverse proxies.
-
-    On Render or other reverse proxies, request.client.host is the proxy itself.
-    The leftmost IP in X-Forwarded-For is the true client address.
-    """
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        # Leftmost entry is the originating client
-        return forwarded.split(",")[0].strip()
+    """Use the address resolved by the ASGI server."""
     if request.client and request.client.host:
         return request.client.host
     return "127.0.0.1"

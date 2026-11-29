@@ -47,6 +47,7 @@ class Session(BaseModel):
     customer_id: UUID | None = None
     character: str = "neko"
     expires_at: datetime
+    seated_at: datetime | None = None
     created_at: datetime | None = None
 
 

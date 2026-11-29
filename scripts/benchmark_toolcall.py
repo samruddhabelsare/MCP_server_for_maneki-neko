@@ -276,9 +276,7 @@ def _matches_arguments(actual: dict[str, Any], expected: dict[str, Any]) -> bool
         elif field == "has_instructions":
             if bool(str(actual.get("instructions") or "").strip()) != value:
                 return False
-        elif field not in actual or actual[field] != value:
-            return False
-        elif (type(value) is bool and type(actual[field]) is not bool) or (
+        elif field not in actual or actual[field] != value or (type(value) is bool and type(actual[field]) is not bool) or (
             field == "qty" and type(actual[field]) is not int
         ):
             return False

@@ -25,9 +25,11 @@ import logging
 import time
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
+import anyio
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from postgrest.exceptions import APIError
@@ -73,7 +75,7 @@ from maneki.services.orders import (
     require_session_order,
 )
 from maneki.services.sessions import create_session, get_session, invalidate_session_cache
-from maneki.services.token import issue_token, verify_token
+from maneki.services.token import issue_token, verify_table_pass, verify_token
 from maneki.staff_api import (
     PaymentMethod,
     ServiceRequest,
@@ -129,6 +131,10 @@ class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=2000)
 
 
+class SeatVisit(BaseModel):
+    table_pass: str = Field(min_length=1, max_length=256)
+
+
 # ── Health ────────────────────────────────────────────────────────────────────
 
 @router.get("/healthz", tags=["ops"])
@@ -163,8 +169,9 @@ def healthz() -> JSONResponse:
 # ── Sessions ──────────────────────────────────────────────────────────────────
 
 @router.post("/sessions", tags=["sessions"])
+@limiter.limit("60/minute")
 def create_session_endpoint(
-    payload: CreateSessionRequest, authorization: str | None = Header(default=None),
+    request: Request, payload: CreateSessionRequest, authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Start a dining session, optionally with a verified Supabase phone identity."""
     table = (get_db().table("restaurant_tables").select("id")
@@ -247,7 +254,7 @@ def dining_state(id: UUID, authorization: str | None = Header(default=None)) -> 
         draft=format_draft(draft), orders=[order.model_dump() for order in orders],
         outstanding_total=round(sum(order.total_amount for order in orders
                                     if order.status not in ("billed", "cancelled")), 2),
-        requests=requests, character=session.character,
+        requests=requests, character=session.character, table_verified=_is_seated(session),
     )
 
 
@@ -256,7 +263,31 @@ def create_service_request(
     id: UUID, payload: ServiceRequest, authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     session = _verify_session_access(id, authorization)
+    _require_seated(session)
     return ok(request=request_table_service(session.id, payload))
+
+
+@router.post("/sessions/{id}/seat", tags=["sessions"])
+@limiter.limit("12/minute", key_func=get_chat_rate_limit_key)
+def seat_visit(
+    request: Request, id: UUID, payload: SeatVisit, authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    session = _verify_session_access(id, authorization)
+    if session.seated_at is None:
+        verify_table_pass(payload.table_pass, session.restaurant_id, session.table_number)
+        rows = (get_db().table("restaurant_tables").select("id").eq("restaurant_id", str(session.restaurant_id))
+                .eq("table_number", session.table_number).eq("is_active", True).limit(1).execute().data)
+        if not rows:
+            raise ForbiddenError("This table is no longer available.")
+        get_db().table("sessions").update({"seated_at": datetime.now(UTC).isoformat()}).eq("id", str(id)).execute()
+        invalidate_session_cache(id)
+    return ok(table_verified=True)
+
+
+@router.get("/sessions/{id}/voice-access", tags=["sessions"])
+def voice_access(id: UUID, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    _require_seated(_verify_session_access(id, authorization))
+    return ok()
 
 
 @router.get("/sessions/{id}/draft", tags=["drafts"])
@@ -295,7 +326,7 @@ def clear_session_draft_endpoint(
 def confirm_session_order_endpoint(
     id: UUID, payload: DraftVersion, authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    _verify_session_access(id, authorization)
+    _require_seated(_verify_session_access(id, authorization))
     order = confirm_order(id, payload.draft_id, payload.revision)
     return ok(order=order.model_dump())
 
@@ -377,7 +408,7 @@ async def session_chat_endpoint(
 async def _observe_chat_reply(
     chat: AsyncGenerator[str, None], session: Session, turn: ReplyTurn,
 ) -> AsyncGenerator[str, None]:
-    outcome: ReplyOutcome | None = None
+    outcome: ReplyOutcome = "interrupted"
     try:
         async with aclosing(chat):
             async for event in chat:
@@ -388,16 +419,16 @@ async def _observe_chat_reply(
                     outcome = "replied"
                 yield event
     except Exception:
-        if outcome is None:
+        if outcome == "interrupted":
             outcome = "failed"
         raise
     finally:
-        if outcome is not None:
+        with anyio.CancelScope(shield=True):
             try:
                 if turn.write is not None:
                     conversation_id = await asyncio.shield(turn.write)
                     await asyncio.to_thread(finish_reply_turn, conversation_id, turn.id, outcome)
-                elif outcome != "replied":
+                elif outcome in ("failed", "timed_out"):
                     await asyncio.to_thread(
                         save_message, session.id, session.restaurant_id, "tool", outcome,
                         tool_name=REPLY_FAILURE_EVENT,
@@ -441,6 +472,15 @@ def submit_feedback_endpoint(
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
+
+def _is_seated(session: Session) -> bool:
+    return session.seated_at is not None or not get_settings().table_passes_required
+
+
+def _require_seated(session: Session) -> None:
+    if not _is_seated(session):
+        raise ManekiError("Enter a table pass from staff to continue.", code="table_pass_required", status=403)
 
 
 def _verify_session_access(session_id: UUID, authorization: str | None) -> Session:

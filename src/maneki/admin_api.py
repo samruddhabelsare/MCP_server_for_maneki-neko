@@ -155,12 +155,16 @@ def get_feedback_analytics(
     restaurant_id: Annotated[UUID, Query(description="UUID of the restaurant")],
     staff: AdminCredential,
     range: Annotated[str, Query(description="Time range: all | 7d | 1m")] = "7d",
+    start_date: str | None = None,
+    end_date: str | None = None,
 ) -> dict[str, Any]:
     """Retrieve feedback and rating analytics for the admin dashboard."""
     require_staff_scope(staff, restaurant_id, "admin")
     data = svc_feedback_summary(
         restaurant_id=str(restaurant_id),
         range=range,
+        start_date=start_date,
+        end_date=end_date,
     )
     return {
         "average_rating": data.get("average_rating"),

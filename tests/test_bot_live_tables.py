@@ -104,7 +104,7 @@ def test_bot_tables_keep_visits_separate_and_signal_current_attention(monkeypatc
     assert rows[earlier]["stage"] == "bill_requested" and rows[earlier]["ready_rounds"] == 1
     assert rows[earlier]["last_message"]["content"] == "Earlier reply"
     assert rows[waiting]["attention"][0]["kind"] == "waiting_for_reply"
-    assert rows[waiting]["waiter_status"]["state"] == "responding"
+    assert rows[waiting]["waiter_status"]["state"] == "overdue"
     assert rows[failing]["attention"][0]["kind"] == "reply_failed"
     assert rows[failing]["last_message"]["content"] == "Show me the menu"
     assert rows[fresh]["attention"] == []

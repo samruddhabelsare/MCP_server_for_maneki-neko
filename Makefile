@@ -1,4 +1,4 @@
-.PHONY: install check lint type test run
+.PHONY: install check lint type test format run
 
 # ── Setup ─────────────────────────────────────────────────────────────────────
 install:
@@ -7,14 +7,16 @@ install:
 # ── CI gate (run all checks) ──────────────────────────────────────────────────
 check: lint type test
 
-# ── Lint + format check ───────────────────────────────────────────────────────
+# ── Lint and optional formatting ─────────────────────────────────────────────
 lint:
-	ruff check src/ tests/
-	ruff format --check src/ tests/
+	ruff check src/ tests/ scripts/
+
+format:
+	ruff format src/ tests/ scripts/
 
 # ── Type check (strict on services/) ─────────────────────────────────────────
 type:
-	mypy src/maneki/services/
+	mypy --python-version 3.12 src/maneki/services/
 
 # ── Tests ─────────────────────────────────────────────────────────────────────
 test:

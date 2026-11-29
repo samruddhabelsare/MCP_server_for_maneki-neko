@@ -1,5 +1,5 @@
 """Tests for HMAC-SHA256 session token issuance and verification."""
-import time
+from datetime import UTC
 from uuid import uuid4
 
 import pytest
@@ -63,10 +63,10 @@ def test_verify_token_malformed() -> None:
 
 
 def test_token_capped_at_session_expires_at() -> None:
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
     sid = uuid4()
     # Session expires in 30 minutes
-    session_expiry = datetime.now(timezone.utc) + timedelta(minutes=30)
+    session_expiry = datetime.now(UTC) + timedelta(minutes=30)
     # Request 6 hours TTL, but expect cap at 30 minutes
     token = issue_token(sid, session_expires_at=session_expiry, ttl_hours=6)
     parts = token.split(".")

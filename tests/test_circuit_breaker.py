@@ -1,9 +1,7 @@
 """Tests for AsyncCircuitBreaker and mid-stream failure tripping in orchestrator."""
 import asyncio
-import json
 import time
 from typing import Any
-from unittest.mock import MagicMock
 from uuid import uuid4
 
 import httpx

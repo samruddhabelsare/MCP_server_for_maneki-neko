@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any
 
 import httpx
 
@@ -85,10 +84,8 @@ class AsyncCircuitBreaker:
         if isinstance(exc, asyncio.CancelledError):
             return
 
-        if isinstance(exc, httpx.HTTPStatusError):
-            if 400 <= exc.response.status_code < 500:
-                # 4xx is a client-side or semantic error, not an upstream infrastructure outage
-                return
+        if isinstance(exc, httpx.HTTPStatusError) and 400 <= exc.response.status_code < 500:
+            return
 
         self.failure_count += 1
         self.last_failure_time = time.monotonic()

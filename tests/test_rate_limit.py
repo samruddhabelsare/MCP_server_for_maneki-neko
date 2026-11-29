@@ -1,6 +1,6 @@
 """Tests for proxy-aware IP and session-keyed rate limiting."""
-from uuid import uuid4
 from unittest.mock import MagicMock
+from uuid import uuid4
 
 from fastapi import Request
 
@@ -8,10 +8,11 @@ from maneki.rate_limit import get_chat_rate_limit_key, get_real_ip
 from maneki.services.token import issue_token
 
 
-def test_get_real_ip_with_x_forwarded_for() -> None:
+def test_get_real_ip_uses_asgi_address_with_untrusted_x_forwarded_for() -> None:
     request = MagicMock(spec=Request)
     request.headers = {"x-forwarded-for": "198.51.100.42, 10.0.0.1, 172.16.0.1"}
-    assert get_real_ip(request) == "198.51.100.42"
+    request.client.host = "192.0.2.1"
+    assert get_real_ip(request) == "192.0.2.1"
 
 
 def test_get_real_ip_direct_client() -> None:
@@ -51,7 +52,8 @@ def test_get_chat_rate_limit_key_from_path() -> None:
 def test_get_chat_rate_limit_key_fallback_to_ip() -> None:
     request = MagicMock(spec=Request)
     request.headers = {"x-forwarded-for": "198.51.100.99"}
+    request.client.host = "192.0.2.1"
     request.path_params = {}
 
     key = get_chat_rate_limit_key(request)
-    assert key == "ip:198.51.100.99"
+    assert key == "ip:192.0.2.1"

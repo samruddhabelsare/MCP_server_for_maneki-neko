@@ -43,7 +43,8 @@ def find_open_draft(session_id: UUID, restaurant_id: UUID, draft_id: UUID) -> Dr
         .eq("id", str(draft_id)).eq("session_id", str(session_id))
         .eq("restaurant_id", str(restaurant_id)).eq("status", "open").limit(1).execute()
     )
-    return _parse_draft(result.data[0]) if result.data else None
+    rows = cast(list[dict[str, Any]], result.data)
+    return _parse_draft(rows[0]) if rows else None
 
 
 def add_item(

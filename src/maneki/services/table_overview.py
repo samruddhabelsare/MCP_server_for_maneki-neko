@@ -256,7 +256,10 @@ def _waiter_status(visit: Visit, now: datetime) -> dict[str, str] | None:
         if (latest["role"] == "assistant" or sent_at <= started_at) and (
             started_at >= now - timedelta(minutes=ACTIVITY_MINUTES)
         ):
-            return {"state": turn["content"], "since": turn["created_at"]}
+            state = turn["content"]
+            if state == "responding" and (now - started_at).total_seconds() >= REPLY_WAIT_SECONDS:
+                state = "overdue"
+            return {"state": state, "since": turn["created_at"]}
 
     if sent_at < now - timedelta(minutes=ACTIVITY_MINUTES):
         return None
@@ -287,9 +290,10 @@ def _bot_visit(key: str, visit: Visit, now: datetime) -> dict[str, Any]:
     if waiter:
         state = waiter["state"]
         since = waiter["since"]
-        if state in ("timed_out", "failed"):
+        if state in ("timed_out", "failed", "interrupted"):
             attention.append({"kind": f"reply_{state}", "since": since})
-        if state in ("responding", "waiting") and (now - datetime.fromisoformat(since)).total_seconds() >= REPLY_WAIT_SECONDS:
+        if state == "overdue" or (state == "waiting" and
+                                 (now - datetime.fromisoformat(since)).total_seconds() >= REPLY_WAIT_SECONDS):
             attention.append({"kind": "waiting_for_reply", "since": since})
 
     visible = next((message for message in visit.chat_events if message["role"] in ("user", "assistant")), None)

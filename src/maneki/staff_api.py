@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import time
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Annotated, Any, Literal, cast
 from uuid import UUID
 
@@ -20,7 +21,9 @@ from maneki.services.bots import table_bot
 from maneki.services.conversations import TABLE_CHAT_HOURS, load_messages, load_table_messages
 from maneki.services.menu import invalidate_menu_cache
 from maneki.services.personas import TABLE_PERSONAS
+from maneki.services.staff_passwords import hash_staff_pin, verify_staff_pin
 from maneki.services.table_overview import load_bill_previews, load_bot_tables, load_table_overview
+from maneki.services.token import issue_table_pass
 
 router = APIRouter(prefix="/staff", tags=["Staff"])
 StaffRole = Literal["admin", "kds", "bot_manager"]
@@ -95,10 +98,17 @@ def login(request: Request, payload: StaffLogin) -> dict[str, Any]:
         .eq("restaurant_id", str(restaurant["id"]))
         .eq("username", payload.username.strip().lower()).limit(1).execute().data
     )
-    pin_hash = hashlib.sha256(payload.pin.encode()).hexdigest()
-    if not credentials or not hmac.compare_digest(str(credentials[0]["pin_hash"]), pin_hash):
+    if not credentials:
         raise UnauthorizedError("Invalid restaurant code, username, or PIN.")
-    staff = Staff.model_validate(credentials[0])
+    row = cast(dict[str, Any], credentials[0])
+    stored = row["pin_hash"]
+    valid, upgrade = verify_staff_pin(payload.pin, stored)
+    if not valid:
+        raise UnauthorizedError("Invalid restaurant code, username, or PIN.")
+    staff = Staff.model_validate(row)
+    if upgrade:
+        (db.table("restaurant_credentials").update({"pin_hash": hash_staff_pin(payload.pin)})
+         .eq("id", str(staff.id)).eq("pin_hash", stored).execute())
     expires = int(time.time()) + 8 * 3600
     signature = _staff_signature(str(staff.id), str(expires))
     return {
@@ -107,6 +117,19 @@ def login(request: Request, payload: StaffLogin) -> dict[str, Any]:
         "username": staff.username, "role": staff.role, "expiresAt": expires,
         "token": f"{staff.id}.{expires}.{signature}",
     }
+
+
+@router.post("/table-passes/{table_number}")
+def table_pass(table_number: Annotated[int, Field(ge=1)], staff: StaffIdentity) -> dict[str, Any]:
+    require_staff_scope(staff, staff.restaurant_id, "admin", "kds")
+    rows = (
+        get_db().table("restaurant_tables").select("id").eq("restaurant_id", str(staff.restaurant_id))
+        .eq("table_number", table_number).eq("is_active", True).limit(1).execute().data
+    )
+    if not rows:
+        raise ManekiError("Select an active table.", status=404, code="table_unavailable")
+    token, expires_at = issue_table_pass(staff.restaurant_id, table_number)
+    return {"table_pass": token, "expires_at": expires_at}
 
 
 @router.get("/orders")
@@ -349,26 +372,35 @@ def service_queue(staff: StaffIdentity, include_bills: bool = False) -> dict[str
 
 
 class ServiceAction(BaseModel):
-    action: Literal["acknowledge", "resolve", "settle"]
+    action: Literal["acknowledge", "resolve", "settle", "close_empty"]
     payment_method: PaymentMethod | None = None
+    order_ids: list[UUID] | None = Field(None, max_length=100)
+    amount_due: Decimal | None = Field(None, ge=0, decimal_places=2, allow_inf_nan=False)
 
 
 @router.patch("/requests/{request_id}")
 def update_service_request(request_id: UUID, payload: ServiceAction, staff: StaffIdentity) -> dict[str, Any]:
     require_staff_scope(staff, staff.restaurant_id, "admin", "kds")
     db = get_db()
-    if payload.action == "settle":
-        if payload.payment_method is None:
-            raise ManekiError("Select the payment method received.", status=422, code="payment_method_required")
+    if payload.action in ("settle", "close_empty"):
+        empty = payload.action == "close_empty"
+        if not empty and (payload.payment_method is None or not payload.order_ids or payload.amount_due is None):
+            raise ManekiError("Review the bill and select the payment method received.",
+                              status=422, code="bill_review_required")
         try:
-            result = db.rpc("settle_table_bill", {
+            result = db.rpc("settle_reviewed_bill", {
                 "p_restaurant_id": str(staff.restaurant_id), "p_request_id": str(request_id),
-                "p_payment_method": payload.payment_method,
+                "p_payment_method": None if empty else payload.payment_method,
+                "p_order_ids": [] if empty else [str(order) for order in payload.order_ids or []],
+                "p_amount_due": "0" if empty else str(payload.amount_due),
             }).execute()
         except APIError as exc:
             if exc.message == "delivery_pending":
                 raise ManekiError("Mark all outstanding rounds delivered before settling the bill.",
                                   status=409, code="delivery_pending") from exc
+            if exc.message == "bill_changed":
+                raise ManekiError("The bill changed. Review the updated amount before recording payment.",
+                                  status=409, code="bill_changed") from exc
             raise
     else:
         target = "acknowledged" if payload.action == "acknowledge" else "resolved"

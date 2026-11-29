@@ -6,6 +6,7 @@ The app fails fast at startup if any required variable is missing.
 from __future__ import annotations
 
 from functools import lru_cache
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -53,6 +54,8 @@ class Settings(BaseSettings):
 
     # ── Session / misc ──────────────────────────────────────────────────────
     session_ttl_hours: int = Field(default=6, ge=1)
+    table_passes_required: bool = True
+    report_timezone: str = "Asia/Kolkata"
     log_level: str = Field(default="INFO")
     port: int = Field(default=8000, ge=1, le=65535)
 
@@ -100,6 +103,15 @@ class Settings(BaseSettings):
         if upper not in allowed:
             raise ValueError(f"log_level must be one of {allowed}")
         return upper
+
+    @field_validator("report_timezone")
+    @classmethod
+    def _validate_report_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise ValueError("REPORT_TIMEZONE must be a valid IANA timezone.") from exc
+        return value
 
     @property
     def cors_origins_list(self) -> list[str]:

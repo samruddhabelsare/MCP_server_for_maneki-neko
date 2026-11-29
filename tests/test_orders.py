@@ -173,10 +173,17 @@ def test_guest_flow_works() -> None:
 def test_feedback_submission() -> None:
     add_item(session_id=SESSION_ID, restaurant_id=REST_ID, name="Matcha Ice Cream", qty=1)
     order = confirm_order(SESSION_ID)
+    with pytest.raises(ManekiError, match="bill is settled"):
+        submit_feedback(order_id=order.id, rating=5)
+    for status in ("preparing", "ready", "delivered"):
+        update_order_status(order.id, status)
+    mark_billed(order.id)
 
     fb = submit_feedback(order_id=order.id, rating=5, comment="Delicious matcha!")
     assert fb.rating == 5
     assert fb.comment == "Delicious matcha!"
+    repeated = submit_feedback(order_id=order.id, rating=1, comment="A second attempt")
+    assert repeated.id == fb.id and repeated.rating == 5
 
     # Out of range rating
     with pytest.raises(ValidationError):

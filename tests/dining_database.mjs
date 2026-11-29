@@ -34,7 +34,8 @@ try {
             table_number int, items jsonb, total_amount numeric, status text, customer_phone text,
             payment_method text DEFAULT 'cash', created_at timestamptz DEFAULT now()
         );
-        CREATE TABLE feedback (id uuid PRIMARY KEY);
+        CREATE TABLE feedback (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), order_id uuid,
+            rating int, comment text, created_at timestamptz DEFAULT now());
         CREATE TABLE conversation_logs (id uuid PRIMARY KEY);
         GRANT ALL ON ALL TABLES IN SCHEMA public TO anon;
         ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO service_role;
@@ -44,6 +45,7 @@ try {
         '001_drafts_conversations', '002_confirm_draft_rpc', '003_schema_patches',
         '004_atomic_draft_ops', '005_kds_index', '006_customer_history_index',
         '007_dining_checkout', '008_staff_and_service',
+        '009_dining_repairs', '010_restaurant_reports',
     ]) {
         await db.exec(await readFile(new URL(`../sql/${migration}.sql`, import.meta.url), 'utf8'));
     }
@@ -105,16 +107,39 @@ try {
     const bill = await one(`SELECT * FROM request_table_service($1, 'bill', 'card')`, [session]);
     const repeatedBill = await one(`SELECT * FROM request_table_service($1, 'bill', 'cash')`, [session]);
     assert.equal(repeatedBill.id, bill.id);
-    await assert.rejects(one('SELECT * FROM settle_table_bill($1,$2,$3)',
-        [restaurant, bill.id, 'card']), /delivery_pending/);
+    const reviewed = (request, payment, ids, amount) => one(
+        'SELECT * FROM settle_reviewed_bill($1,$2,$3,$4,$5)', [restaurant, request, payment, ids, amount]);
+    await assert.rejects(reviewed(bill.id, 'card', [first.order.id, second.order.id], 750), /delivery_pending/);
     await db.exec("UPDATE orders SET status = 'delivered'");
-    const settled = await one('SELECT * FROM settle_table_bill($1,$2,$3)', [restaurant, bill.id, 'card']);
+    await assert.rejects(reviewed(bill.id, 'card', [first.order.id], 500), /bill_changed/);
+    await assert.rejects(reviewed(bill.id, 'card', [first.order.id, second.order.id], 749), /bill_changed/);
+    const settled = await reviewed(bill.id, 'card', [first.order.id, second.order.id], 750);
     assert.equal(settled.status, 'resolved');
     assert.equal((await one("SELECT count(*)::int AS n FROM orders WHERE status = 'billed' AND payment_method = 'card'")).n, 2);
+    assert.equal((await reviewed(bill.id, 'card', [first.order.id, second.order.id], 750)).status, 'resolved');
+
+    const cancelledRound = await confirm(await draft('add', { price: 250 }));
+    const emptyRequest = await one("SELECT * FROM request_table_service($1, 'bill', 'cash')", [session]);
+    await db.query("UPDATE orders SET status = 'cancelled' WHERE id = $1", [cancelledRound.order.id]);
+    const closed = await reviewed(emptyRequest.id, null, [], 0);
+    assert.equal(closed.status, 'resolved');
+    assert.equal(closed.payment_method, null);
+
+    await db.query('INSERT INTO feedback (order_id, rating, comment) VALUES ($1, 4, $2)', [first.order.id, 'Good']);
+    await assert.rejects(one('INSERT INTO feedback (order_id, rating) VALUES ($1, 5)', [first.order.id]), /duplicate key/);
+    const sales = (await one("SELECT report_sales($1, NULL, NULL, 'Asia/Kolkata') AS data", [restaurant])).data;
+    assert.equal(sales.total_orders, 3);
+    assert.equal(sales.total_revenue, 750);
+    assert.equal(sales.timeline.reduce((total, day) => total + day.revenue, 0), 750);
+    const reviews = (await one('SELECT report_feedback($1, NULL, NULL) AS data', [restaurant])).data;
+    assert.equal(reviews.total_feedback, 1);
+    assert.equal(reviews.average_rating, 4);
+    assert.equal(reviews.rating_breakdown['4'], 1);
 
     await db.exec('RESET ROLE; SET ROLE anon');
     await assert.rejects(one('SELECT * FROM orders'), /permission denied/);
     await assert.rejects(confirm(quoted), /permission denied/);
+    await assert.rejects(one('SELECT report_feedback($1, NULL, NULL)', [restaurant]), /permission denied/);
     console.log('PostgreSQL checkout and staff migration checks passed.');
 } finally {
     await db.close();

@@ -21,7 +21,7 @@ from maneki.models import Conversation, Message
 TABLE_CHAT_HOURS = 24
 REPLY_FAILURE_EVENT = "waiter_reply_failed"
 REPLY_TURN_EVENT = "waiter_reply_turn"
-ReplyOutcome = Literal["replied", "timed_out", "failed"]
+ReplyOutcome = Literal["replied", "timed_out", "failed", "interrupted"]
 
 
 @dataclass

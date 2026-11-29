@@ -60,6 +60,7 @@ def get_session(session_id: UUID | str) -> Session:
         customer_id=UUID(str(raw["customer_id"])) if raw.get("customer_id") else None,
         character=str(raw.get("character") or "neko"),
         expires_at=datetime.fromisoformat(str(raw["expires_at"])),
+        seated_at=datetime.fromisoformat(str(raw["seated_at"])) if raw.get("seated_at") else None,
         created_at=datetime.fromisoformat(str(raw["created_at"])) if raw.get("created_at") else None,
     )
 
