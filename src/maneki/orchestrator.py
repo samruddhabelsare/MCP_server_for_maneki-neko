@@ -801,7 +801,8 @@ async def stream_orchestrator_chat(
         return task
 
     is_doraemon = get_persona(character).id == "doraemon"
-    language = doraemon_language(user_message) if is_doraemon else None
+    turn_language = doraemon_language(user_message) if is_doraemon else None
+    language = turn_language
     history: list[Message] | None = None
     history_was_cleared = False
 
@@ -1002,13 +1003,23 @@ async def stream_orchestrator_chat(
         menu_items=menu_items,
         restaurant_id=rid,
     )
+    model_message = user_message
+    hinglish = False
     if is_doraemon:
-        if language is not None:
-            sys_prompt += f"\nREPLY LANGUAGE FOR THIS TURN: {language}. Use it throughout your spoken reply."
+        model_language = turn_language or recent_language(past_msgs)
+        hinglish = model_language == "Hinglish"
+        if turn_language is not None:
+            instruction = (
+                "Use casual Roman-script Hinglish in every sentence."
+                if hinglish else "Use natural English throughout, including the greeting and follow-up question."
+            )
+            sys_prompt = f"REPLY LANGUAGE FOR THIS TURN: {model_language}. {instruction}\n\n{sys_prompt}"
+            model_message = f"Reply in {model_language}.\n\nGuest message: {user_message}"
         else:
-            sys_prompt += f"\nREPLY LANGUAGE FOR AN AMBIGUOUS TURN: {recent_language(past_msgs)}."
-            sys_prompt += " If the latest message is clearly in one language, match it instead."
-    hinglish = is_doraemon and (language or recent_language(past_msgs)) == "Hinglish"
+            sys_prompt = (
+                f"REPLY LANGUAGE FOR AN AMBIGUOUS TURN: {model_language}. "
+                f"Match the latest guest message if it is clearly English or Hinglish.\n\n{sys_prompt}"
+            )
 
     # ── 5. Build message chain ────────────────────────────────────────────────
     if current_draft is not None:
@@ -1022,7 +1033,7 @@ async def stream_orchestrator_chat(
         )
     messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
     messages.extend({"role": msg.role, "content": msg.content} for msg in past_msgs)
-    messages.append({"role": "user", "content": user_message})
+    messages.append({"role": "user", "content": model_message})
 
     # ── 5b. Emit 'cleared' SSE if history was wiped due to inactivity ────────
     # The UI should listen for this event and wipe the visible chat log so the

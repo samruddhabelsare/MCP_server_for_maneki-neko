@@ -731,6 +731,7 @@ async def test_read_only_model_cannot_mutate_and_unverified_claim_never_becomes_
     assert "YOU ARE: Doraemon" in payload["messages"][0]["content"]
     assert "22nd-century robot cat" in payload["messages"][0]["content"]
     assert "REPLY LANGUAGE FOR THIS TURN: English" in payload["messages"][0]["content"]
+    assert payload["messages"][-1]["content"].startswith("Reply in English.\n\nGuest message: ")
 
     reply = await ask("Add the usual to my cart.")
     assert "Your cart is unchanged" in reply and "2 Chicken Ramen" not in reply
