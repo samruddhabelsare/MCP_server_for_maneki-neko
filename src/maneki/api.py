@@ -20,7 +20,10 @@ POST /orders/{id}/mark-billed additionally requires ``X-Admin-Key``.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from typing import Any
 from uuid import UUID
 
@@ -41,7 +44,8 @@ from maneki.errors import ForbiddenError, ManekiError, SessionExpiredError, Unau
 from maneki.models import Session, ok
 from maneki.orchestrator import stream_orchestrator_chat
 from maneki.rate_limit import get_chat_rate_limit_key, limiter
-from maneki.services.conversations import load_messages
+from maneki.services.bots import character_for_table
+from maneki.services.conversations import REPLY_FAILURE_EVENT, load_messages, save_message
 from maneki.services.customers import invalidate_customer_profile, normalize_phone
 from maneki.services.drafts import (
     clear_draft,
@@ -70,6 +74,7 @@ from maneki.staff_api import (
 )
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 _start_time = time.time()
 
@@ -170,7 +175,7 @@ def create_session_endpoint(
     session = create_session(
         restaurant_id=payload.restaurant_id,
         table_number=payload.table_number,
-        character=payload.character,
+        character=character_for_table(payload.restaurant_id, payload.table_number, payload.character),
     )
 
     customer_data = (
@@ -234,7 +239,7 @@ def dining_state(id: UUID, authorization: str | None = Header(default=None)) -> 
         draft=format_draft(draft), orders=[order.model_dump() for order in orders],
         outstanding_total=round(sum(order.total_amount for order in orders
                                     if order.status not in ("billed", "cancelled")), 2),
-        requests=requests,
+        requests=requests, character=session.character,
     )
 
 
@@ -349,7 +354,7 @@ async def session_chat_endpoint(
         **({"draft_id": payload.draft_id} if payload.draft_id else {}),
     )
     return StreamingResponse(
-        generator,
+        _observe_chat_errors(generator, session),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -357,6 +362,27 @@ async def session_chat_endpoint(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+async def _observe_chat_errors(chat: AsyncGenerator[str, None], session: Session) -> AsyncGenerator[str, None]:
+    failed = False
+    try:
+        async with aclosing(chat):
+            async for event in chat:
+                failed = failed or event.startswith("event: error\n")
+                yield event
+    except Exception:
+        failed = True
+        raise
+    finally:
+        if failed:
+            try:
+                await asyncio.to_thread(
+                    save_message, session.id, session.restaurant_id, "tool", "Waiter reply failed.",
+                    tool_name=REPLY_FAILURE_EVENT,
+                )
+            except Exception:
+                logger.warning("Could not record waiter reply failure", exc_info=True)
 
 
 # ── Orders ────────────────────────────────────────────────────────────────────

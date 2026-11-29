@@ -7,13 +7,15 @@ Handles:
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID, uuid4
 
 from maneki.db import get_db
 from maneki.models import Conversation, Message
 
+TABLE_CHAT_HOURS = 24
+REPLY_FAILURE_EVENT = "waiter_reply_failed"
 
 def get_or_create_conversation(
     session_id: UUID | str,
@@ -88,6 +90,7 @@ def load_messages(
     limit: int = 50,
     *,
     roles: tuple[str, ...] = (),
+    since: datetime | None = None,
 ) -> list[Message]:
     """Load the last `limit` messages for this session, oldest first.
 
@@ -110,9 +113,33 @@ def load_messages(
     query = db.table("messages").select("*").eq("conversation_id", str(conv_id))
     if roles:
         query = query.in_("role", list(roles))
+    if since is not None:
+        query = query.gte("created_at", since.isoformat())
     res = query.order("created_at", desc=True).order("id", desc=True).limit(limit).execute()
     rows = cast(list[dict[str, Any]], res.data) if res.data else []
     return [_parse_message(r) for r in reversed(rows)]
+
+
+def load_table_messages(restaurant_id: UUID, table_number: int) -> list[dict[str, Any]]:
+    """Read the latest guest-facing messages for a table from the current chat store."""
+    tenant = str(restaurant_id)
+    cutoff = (datetime.now(UTC) - timedelta(hours=TABLE_CHAT_HOURS)).isoformat()
+    result = (
+        get_db().table("messages").select(
+            "id,role,content,created_at,conversations!inner(restaurant_id,sessions!inner(restaurant_id,table_number))"
+        )
+        .eq("conversations.restaurant_id", tenant).eq("conversations.sessions.restaurant_id", tenant)
+        .eq("conversations.sessions.table_number", table_number)
+        .in_("role", ["user", "assistant"]).gte("created_at", cutoff)
+        .order("created_at", desc=True).order("id", desc=True).limit(50).execute()
+    )
+    rows = cast(list[dict[str, Any]], result.data)
+    return [{
+        "id": row["id"],
+        "role": "bot" if row["role"] == "assistant" else "user",
+        "message": row["content"],
+        "created_at": row["created_at"],
+    } for row in rows]
 
 
 def _parse_conversation(raw: dict[str, Any]) -> Conversation:

@@ -94,6 +94,10 @@ class FakeQueryBuilder:
         self._filters.append((col, ("in", vals)))
         return self
 
+    def gte(self, col: str, value: Any) -> FakeQueryBuilder:
+        self._filters.append((col, ("gte", value)))
+        return self
+
     def limit(self, n: int) -> FakeQueryBuilder:
         self._limit = n
         return self

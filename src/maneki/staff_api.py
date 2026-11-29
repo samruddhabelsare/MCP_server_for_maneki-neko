@@ -4,19 +4,23 @@ from __future__ import annotations
 import hashlib
 import hmac
 import time
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Request
 from postgrest.exceptions import APIError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 from maneki.config import get_settings
 from maneki.db import get_db
 from maneki.errors import ForbiddenError, ManekiError, SessionExpiredError, UnauthorizedError
 from maneki.rate_limit import limiter
+from maneki.services.bots import table_bot
+from maneki.services.conversations import TABLE_CHAT_HOURS, load_messages, load_table_messages
 from maneki.services.menu import invalidate_menu_cache
+from maneki.services.personas import TABLE_PERSONAS
+from maneki.services.table_overview import load_bill_previews, load_bot_tables, load_table_overview
 
 router = APIRouter(prefix="/staff", tags=["Staff"])
 StaffRole = Literal["admin", "kds", "bot_manager"]
@@ -119,6 +123,32 @@ def orders(
     return {"data": query.order("created_at", desc=True).limit(limit).execute().data}
 
 
+@router.get("/tables")
+def table_overview(staff: StaffIdentity) -> dict[str, Any]:
+    require_staff_scope(staff, staff.restaurant_id, "admin")
+    return load_table_overview(staff.restaurant_id)
+
+
+@router.get("/bot-tables")
+def bot_tables(staff: StaffIdentity) -> dict[str, Any]:
+    require_staff_scope(staff, staff.restaurant_id, "bot_manager")
+    return load_bot_tables(staff.restaurant_id)
+
+
+@router.get("/bot-visits/{session_id}/messages")
+def bot_visit_messages(session_id: UUID, staff: StaffIdentity) -> dict[str, Any]:
+    require_staff_scope(staff, staff.restaurant_id, "bot_manager")
+    visits = cast(list[dict[str, Any]], get_db().table("sessions").select("table_number")
+                  .eq("id", str(session_id)).eq("restaurant_id", str(staff.restaurant_id)).limit(1).execute().data)
+    if not visits:
+        raise ManekiError("Visit not found.", status=404, code="visit_not_found")
+    messages = load_messages(session_id, staff.restaurant_id, roles=("user", "assistant"),
+                             since=datetime.now(UTC) - timedelta(hours=TABLE_CHAT_HOURS))
+    return {"table_number": visits[0]["table_number"], "data": [
+        message.model_dump(include={"id", "role", "content", "created_at"}) for message in messages
+    ]}
+
+
 @router.get("/customers")
 def customers(staff: StaffIdentity) -> dict[str, Any]:
     require_staff_scope(staff, staff.restaurant_id, "admin")
@@ -146,14 +176,76 @@ def feedback(staff: StaffIdentity, start: datetime | None = None, end: datetime 
 @router.get("/bots")
 def bots(staff: StaffIdentity) -> dict[str, Any]:
     require_staff_scope(staff, staff.restaurant_id, "admin", "bot_manager")
-    return {"data": get_db().table("bots").select("*").eq("restaurant_id", str(staff.restaurant_id))
-            .order("table_number").execute().data}
+    db = get_db()
+    tenant = str(staff.restaurant_id)
+    rows = db.table("bots").select("*").eq("restaurant_id", tenant).order("table_number").order("id").execute().data
+    if staff.role == "admin":
+        return {"data": rows}
+    tables = (db.table("restaurant_tables").select("table_number,label,is_active").eq("restaurant_id", tenant)
+              .order("table_number").execute().data)
+    return {"data": rows, "tables": tables}
+
+
+class BotCharacter(BaseModel):
+    character_mode: str = Field(max_length=32)
+
+    @field_validator("character_mode")
+    @classmethod
+    def valid_personality(cls, value: str) -> str:
+        persona = TABLE_PERSONAS.get(value.strip().lower())
+        if persona is None:
+            raise ValueError("Select a supported personality.")
+        return persona.name
+
+
+class BotRegistration(BotCharacter):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+    table_number: int = Field(ge=1)
+
+
+@router.post("/bots", status_code=201)
+def register_bot(payload: BotRegistration, staff: StaffIdentity) -> dict[str, Any]:
+    require_staff_scope(staff, staff.restaurant_id, "bot_manager")
+    db = get_db()
+    tenant = str(staff.restaurant_id)
+    tables = cast(list[dict[str, Any]], db.table("restaurant_tables").select("id").eq("restaurant_id", tenant)
+                  .eq("table_number", payload.table_number).eq("is_active", True).limit(1).execute().data)
+    if not tables:
+        raise ManekiError("Select an active table in your restaurant.", status=404, code="table_unavailable")
+    conflict = ManekiError("This table already has a bot.", status=409, code="table_bot_exists")
+    if table_bot(staff.restaurant_id, payload.table_number):
+        raise conflict
+
+    # The table ID makes simultaneous registration attempts conflict on the existing primary key.
+    try:
+        rows = db.table("bots").insert({
+            **payload.model_dump(), "id": tables[0]["id"], "restaurant_id": tenant,
+            "status": None, "battery": None, "temperature": None,
+        }).execute().data
+    except APIError as exc:
+        if exc.code == "23505":
+            raise conflict from exc
+        raise
+    return {"data": rows[0]}
+
+
+@router.patch("/bots")
+def set_all_bot_characters(payload: BotCharacter, staff: StaffIdentity) -> dict[str, Any]:
+    require_staff_scope(staff, staff.restaurant_id, "bot_manager")
+    rows = (get_db().table("bots").update(payload.model_dump()).eq("restaurant_id", str(staff.restaurant_id))
+            .execute().data)
+    return {"data": rows, "updated": len(rows)}
 
 
 class BotUpdate(BaseModel):
     character_mode: str | None = Field(None, max_length=32)
-    status: Literal["offline", "online", "maintenance"] | None = None
+    status: Literal["offline", "online", "charging", "maintenance"] | None = None
     battery: int | None = Field(None, ge=0, le=100)
+
+    @field_validator("character_mode")
+    @classmethod
+    def valid_personality(cls, value: str | None) -> str | None:
+        return BotCharacter.valid_personality(value) if value is not None else None
 
 
 @router.patch("/bots/{bot_id}")
@@ -174,12 +266,13 @@ def patch_bot(bot_id: UUID, payload: BotUpdate, staff: StaffIdentity) -> dict[st
 @router.get("/bots/{bot_id}/logs")
 def bot_logs(bot_id: UUID, staff: StaffIdentity) -> dict[str, Any]:
     require_staff_scope(staff, staff.restaurant_id, "bot_manager")
-    result = (
-        get_db().table("conversation_logs").select("*,bots!inner(restaurant_id)")
-        .eq("bot_id", str(bot_id)).eq("bots.restaurant_id", str(staff.restaurant_id))
-        .order("created_at", desc=True).limit(50).execute()
-    )
-    return {"data": result.data}
+    rows = cast(list[dict[str, Any]], get_db().table("bots").select("table_number").eq("id", str(bot_id))
+                .eq("restaurant_id", str(staff.restaurant_id)).limit(1).execute().data)
+    if not rows:
+        raise ManekiError("Bot not found.", status=404, code="bot_not_found")
+    number = rows[0]["table_number"]
+    return {"data": load_table_messages(staff.restaurant_id, number) if number is not None else [],
+            "source": "table", "table_number": number}
 
 
 class MenuWrite(BaseModel):
@@ -240,11 +333,19 @@ def request_table_service(session_id: UUID, payload: ServiceRequest) -> dict[str
 
 
 @router.get("/requests")
-def service_queue(staff: StaffIdentity) -> dict[str, Any]:
+def service_queue(staff: StaffIdentity, include_bills: bool = False) -> dict[str, Any]:
     require_staff_scope(staff, staff.restaurant_id, "admin", "kds")
     result = (get_db().table("staff_requests").select("*").eq("restaurant_id", str(staff.restaurant_id))
               .in_("status", ["pending", "acknowledged"]).order("created_at").execute())
-    return {"requests": result.data}
+    requests = cast(list[dict[str, Any]], result.data)
+    if include_bills:
+        session_ids = list(dict.fromkeys(row["session_id"] for row in requests if row["kind"] == "bill"))
+        previews = load_bill_previews(staff.restaurant_id, session_ids)
+        requests = [
+            {**row, "bill": previews[row["session_id"]]} if row["kind"] == "bill" else row
+            for row in requests
+        ]
+    return {"requests": requests}
 
 
 class ServiceAction(BaseModel):
