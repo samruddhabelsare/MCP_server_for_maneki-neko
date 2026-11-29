@@ -48,6 +48,7 @@ class Session(BaseModel):
     character: str = "neko"
     expires_at: datetime
     seated_at: datetime | None = None
+    verification_requested_at: datetime | None = None
     created_at: datetime | None = None
 
 

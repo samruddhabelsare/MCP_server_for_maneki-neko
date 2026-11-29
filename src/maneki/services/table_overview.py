@@ -150,6 +150,8 @@ def _collect_activity(
     visits: dict[int, dict[str, Visit]] = defaultdict(dict)
 
     columns = "id,table_number,created_at,seated_at,order_drafts(items,updated_at)"
+    if show_guest_verification:
+        columns += ",verification_requested_at"
     if include_chat:
         columns += ",character,expires_at," + CHAT_COLUMNS
     query = (
@@ -159,17 +161,19 @@ def _collect_activity(
         .gte("order_drafts.updated_at", cutoff.isoformat())
     )
     active = f"created_at.gte.{cutoff.isoformat()},order_drafts.not.is.null"
+    if show_guest_verification:
+        active += ",verification_requested_at.not.is.null"
     if include_chat:
         query = _with_chat(query, rid, cutoff.isoformat())
         active += ",chat.not.is.null"
     for session in _rows(query.or_(active)):
         visit = Visit(has_recent_activity=True)
+        requested_at = session.get("verification_requested_at")
         if (
-            show_guest_verification and session.get("seated_at") is None
+            show_guest_verification and requested_at and session.get("seated_at") is None
             and configured.get(session["table_number"], {}).get("is_active")
         ):
-            sid = session["id"]
-            visit.pending_verification = {"session_id": sid, "code": sid[-6:].upper()}
+            visit.pending_verification = {"session_id": session["id"], "requested_at": requested_at}
         visit.record_activity(session["created_at"])
         if include_chat:
             _record_session(visit, session)

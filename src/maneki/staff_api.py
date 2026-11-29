@@ -143,7 +143,7 @@ def verify_table_visit(
 ) -> dict[str, Any]:
     require_staff_scope(staff, staff.restaurant_id, "admin")
     _require_active_table(staff.restaurant_id, table_number)
-    if not mark_table_verified(session_id, staff.restaurant_id, table_number):
+    if not mark_table_verified(session_id, staff.restaurant_id, table_number, require_request=True):
         raise ManekiError("This visit is unavailable. Refresh Live Tables.", status=404, code="visit_unavailable")
     return {"table_verified": True}
 

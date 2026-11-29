@@ -78,6 +78,7 @@ from maneki.services.sessions import (
     get_session,
     invalidate_session_cache,
     mark_table_verified,
+    request_visit_verification,
 )
 from maneki.services.token import issue_token, verify_table_pass, verify_token
 from maneki.staff_api import (
@@ -259,6 +260,7 @@ def dining_state(id: UUID, authorization: str | None = Header(default=None)) -> 
         outstanding_total=round(sum(order.total_amount for order in orders
                                     if order.status not in ("billed", "cancelled")), 2),
         requests=requests, character=session.character, table_verified=_is_seated(session),
+        verification_requested=session.verification_requested_at is not None,
     )
 
 
@@ -291,7 +293,20 @@ def seat_visit(
 @router.get("/sessions/{id}/table-verification", tags=["sessions"])
 def table_verification(id: UUID, authorization: str | None = Header(default=None)) -> dict[str, Any]:
     session = _verify_session_access(id, authorization, fresh=True)
-    return ok(table_verified=_is_seated(session))
+    return ok(table_verified=_is_seated(session), verification_requested=session.verification_requested_at is not None)
+
+
+@router.post("/sessions/{id}/table-verification", tags=["sessions"])
+@limiter.limit("12/minute", key_func=get_chat_rate_limit_key)
+def request_table_verification(request: Request, id: UUID, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    session = _verify_session_access(id, authorization, fresh=True)
+    if not _is_seated(session) and session.verification_requested_at is None:
+        rows = (get_db().table("restaurant_tables").select("id").eq("restaurant_id", str(session.restaurant_id))
+                .eq("table_number", session.table_number).eq("is_active", True).limit(1).execute().data)
+        if not rows:
+            raise ForbiddenError("This table is no longer available.")
+        session = request_visit_verification(session)
+    return ok(table_verified=_is_seated(session), verification_requested=session.verification_requested_at is not None)
 
 
 @router.get("/sessions/{id}/voice-access", tags=["sessions"])
@@ -490,7 +505,7 @@ def _is_seated(session: Session) -> bool:
 
 def _require_seated(session: Session) -> None:
     if not _is_seated(session):
-        raise ManekiError("Enter a table pass from staff to continue.", code="table_pass_required", status=403)
+        raise ManekiError("Request table verification from staff to continue.", code="table_pass_required", status=403)
 
 
 def _verify_session_access(session_id: UUID, authorization: str | None, *, fresh: bool = False) -> Session:

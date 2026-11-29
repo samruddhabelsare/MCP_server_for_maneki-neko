@@ -28,7 +28,7 @@ def test_table_view_keeps_drafts_and_visit_balances_separate(monkeypatch: pytest
             {"table_number": 4, "label": None, "is_active": False},
         ],
         "sessions": [
-            {"id": "new-visit", "table_number": 3, "created_at": earlier, "order_drafts": [
+            {"id": "new-visit", "table_number": 3, "created_at": earlier, "verification_requested_at": recent, "order_drafts": [
                 {"updated_at": recent, "items": [
                     {"name": "Matcha", "qty": 2, "price": "150.50", "instructions": "No ice"},
                 ]},
@@ -89,7 +89,7 @@ def test_table_view_keeps_drafts_and_visit_balances_separate(monkeypatch: pytest
     assert set(tables) == {3, 4, 5, 6}
     newer, older = tables[3]["visits"]
     assert newer["has_recent_activity"] is True
-    assert newer["pending_verification"] == {"session_id": "new-visit", "code": "-VISIT"}
+    assert newer["pending_verification"] == {"session_id": "new-visit", "requested_at": recent}
     assert newer["draft_items"] == [{"name": "Matcha", "qty": 2}]
     assert newer["draft_total"] == 301
     assert newer["amount_due"] == 80.30

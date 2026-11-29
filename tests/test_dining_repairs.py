@@ -87,12 +87,20 @@ def test_staff_approves_only_the_selected_guest_visit(
     monkeypatch.setitem(app.dependency_overrides, staff_identity, lambda: staff)
     assert client.post(approval_url).status_code == 403
     staff.role = "admin"
+    assert client.post(approval_url).status_code == 404
+    assert client.post(status_url, headers=other_guest_auth).status_code == 401
+    assert client.post(status_url, headers=guest_auth).json()["verification_requested"] is True
+    assert client.get(status_url, headers=guest_auth).json()["table_verified"] is False
+    pending_at = fake_db.table("sessions").select("verification_requested_at").eq("id", sid).execute().data[0]
+    assert client.post(status_url, headers=guest_auth).json()["verification_requested"] is True
+    assert fake_db.table("sessions").select("verification_requested_at").eq("id", sid).execute().data[0] == pending_at
     staff.restaurant_id = another_restaurant
     assert client.post(approval_url).status_code == 404
     staff.restaurant_id = restaurant
     assert client.post(f"/staff/tables/5/visits/{sid}/verify").status_code == 404
     assert client.post(approval_url).json() == {"table_verified": True}
     assert client.get(status_url, headers=guest_auth).json()["table_verified"] is True
+    assert client.get(status_url, headers=guest_auth).json()["verification_requested"] is False
     assert client.get(f"/sessions/{sid}/voice-access", headers=guest_auth).status_code == 200
     assert client.get(f"/sessions/{other_guest['session_id']}/table-verification",
                       headers=other_guest_auth).json()["table_verified"] is False

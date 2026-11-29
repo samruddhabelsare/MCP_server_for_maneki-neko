@@ -61,6 +61,9 @@ def get_session(session_id: UUID | str, *, fresh: bool = False) -> Session:
         character=str(raw.get("character") or "neko"),
         expires_at=datetime.fromisoformat(str(raw["expires_at"])),
         seated_at=datetime.fromisoformat(str(raw["seated_at"])) if raw.get("seated_at") else None,
+        verification_requested_at=(
+            datetime.fromisoformat(str(raw["verification_requested_at"])) if raw.get("verification_requested_at") else None
+        ),
         created_at=datetime.fromisoformat(str(raw["created_at"])) if raw.get("created_at") else None,
     )
 
@@ -81,15 +84,36 @@ def invalidate_session_cache(session_id: UUID | str) -> None:
     session_cache.invalidate(f"session:{session_id}")
 
 
-def mark_table_verified(session_id: UUID, restaurant_id: UUID, table_number: int) -> bool:
+def request_visit_verification(session: Session) -> Session:
+    now = datetime.now(UTC).isoformat()
+    (get_db().table("sessions").update({"verification_requested_at": now}).eq("id", str(session.id))
+     .gt("expires_at", now).is_("seated_at", "null").is_("verification_requested_at", "null").execute())
+    return get_session(session.id, fresh=True)
+
+
+def mark_table_verified(
+    session_id: UUID, restaurant_id: UUID, table_number: int, *, require_request: bool = False,
+) -> bool:
     """Verify only the selected, unexpired visit and keep repeat approvals safe."""
     now = datetime.now(UTC).isoformat()
     sid, rid = str(session_id), str(restaurant_id)
     db = get_db()
-    updated = (
-        db.table("sessions").update({"seated_at": now}).eq("id", sid).eq("restaurant_id", rid)
-        .eq("table_number", table_number).gt("expires_at", now).is_("seated_at", "null").execute().data
+    if require_request:
+        pending = (db.table("sessions").select("seated_at,verification_requested_at").eq("id", sid)
+                   .eq("restaurant_id", rid).eq("table_number", table_number).gt("expires_at", now).limit(1).execute().data)
+        row = cast(dict[str, Any], pending[0]) if pending else {}
+        if row.get("seated_at"):
+            invalidate_session_cache(session_id)
+            return True
+        if not row.get("verification_requested_at"):
+            return False
+    query = (
+        db.table("sessions").update({"seated_at": now, "verification_requested_at": None}).eq("id", sid)
+        .eq("restaurant_id", rid).eq("table_number", table_number).gt("expires_at", now).is_("seated_at", "null")
     )
+    if require_request:
+        query = query.eq("verification_requested_at", row["verification_requested_at"])
+    updated = query.execute().data
     if not updated:
         rows = (
             db.table("sessions").select("seated_at").eq("id", sid).eq("restaurant_id", rid)

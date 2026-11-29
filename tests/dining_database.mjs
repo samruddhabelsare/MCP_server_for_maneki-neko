@@ -45,7 +45,7 @@ try {
         '001_drafts_conversations', '002_confirm_draft_rpc', '003_schema_patches',
         '004_atomic_draft_ops', '005_kds_index', '006_customer_history_index',
         '007_dining_checkout', '008_staff_and_service',
-        '009_dining_repairs', '010_restaurant_reports',
+        '009_dining_repairs', '010_restaurant_reports', '011_table_verification_requests',
     ]) {
         await db.exec(await readFile(new URL(`../sql/${migration}.sql`, import.meta.url), 'utf8'));
     }
