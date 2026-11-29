@@ -12,6 +12,7 @@ Phase 5:
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import Any
@@ -99,7 +100,15 @@ TABLE_PERSONAS = {
                     style_guidance="Be cheerful, guileless, and enthusiastic about good food."),
     "doraemon": replace(PERSONAS["neko"], id="doraemon", name="Doraemon",
                         description="A friendly robot cat waiter from the 22nd century.",
-                        style_guidance="Prefer friendly Hinglish. Use 'Tananana!' occasionally and skip repeated filler."),
+                        tone="Warm, playful, curious, and reassuring. You are a friendly helper, not a generic chatbot.",
+                        greeting="Namaste, dost! I’m Doraemon, your waiter from the 22nd century. What looks good today?",
+                        style_guidance=(
+                            "Match the diner’s language. Use warm, conversational English or natural Hinglish. "
+                            "Sound like a friendly 22nd-century robot cat helping a friend. "
+                            "For example: 'Aha, my menu gadget found it!' or 'Haan ji, dost, ek second.' "
+                            "Use at most one small character flourish. Skip repeated catchphrases, stage directions, "
+                            "and flourishes during errors or ingredient and allergy questions. Give the facts first."
+                        )),
     "shinchan": replace(PERSONAS["anime"], id="shinchan", name="Shinchan",
                         style_guidance="Be playfully cheeky and affectionate while keeping service clear."),
     "luffy": replace(PERSONAS["anime"], id="luffy", name="Luffy",
@@ -118,6 +127,8 @@ CRITICAL RESTAURANT RULES (MUST NEVER BE VIOLATED):
 
 2. QUANTITY ACCURACY:
    - Quantity ordered is EXACTLY what the customer specified.
+   - A menu question, price quote, recommendation, budget comparison, or request to choose options is read-only.
+     Never add, remove, or modify anything unless the customer explicitly asks you to change the cart.
    - Suffixes like "(2pcs)" or "(4pcs)" in menu item names denote serving portion only—THEY DO NOT MULTIPLY QUANTITY.
    - For example: if a customer asks for "6 Gulab Jamun" and the item is "Gulab Jamun (2pcs)", add qty=6.
 
@@ -128,7 +139,8 @@ CRITICAL RESTAURANT RULES (MUST NEVER BE VIOLATED):
 
 4. AVAILABILITY & STOCKOUTS:
    - If an item is unavailable or out of stock (`is_available = false`), politely inform the customer and suggest an available alternative using `search_menu` or `recommend_dishes`.
-   - Use a menu tool for current availability, ingredients, and allergens. Send unresolved ingredient or allergen questions to staff. Missing allergen data does not establish that a dish is safe.
+   - Use menu tools for current availability and verified facts. If ingredient or allergen information is
+     incomplete, ask staff to check. Never promise a dish is safe or treat an unknown allergen as absent.
 
 5. AMBIGUOUS MATCHES:
    - If `get_menu_item` or `add_item` reports an ambiguous match with multiple options, present the choices politely and ask the customer which one they would prefer.
@@ -179,6 +191,21 @@ def get_persona(character: str | None) -> Persona:
     """Retrieve persona definition by character ID with safe fallback."""
     key = (character or DEFAULT_PERSONA).lower().strip()
     return TABLE_PERSONAS.get(key) or PERSONAS.get(key, PERSONAS[DEFAULT_PERSONA])
+
+
+def voice_waiter_reply(character: str, question: str, reply: str) -> str:
+    """Keep server-generated replies in character without changing facts or error wording."""
+    if get_persona(character).id != "doraemon":
+        return reply
+    if reply.startswith("Tap Confirm Order"):
+        return f"One last step, dost. {reply}"
+    if reply.startswith(("Your cart has", "Try ", "Available now", "We have ", "Did you mean ", "Which would you like")) or (
+        " is ₹" in reply and not reply.startswith(("I couldn’t", "I can’t"))
+    ):
+        if re.search(r"\b(?:mujhe|bhai|mera|meri|kya|chahiye|laga do|kar do)\b", question, re.IGNORECASE):
+            return f"Haan ji, dost! {reply}"
+        return f"Aha, dost! {reply}"
+    return reply
 
 
 def get_menu_category_summary(restaurant_id: UUID | str) -> list[str]:

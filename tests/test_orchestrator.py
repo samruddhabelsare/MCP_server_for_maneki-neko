@@ -599,6 +599,114 @@ async def test_explicit_confirmation_does_not_call_model(
     assert "event: draft" not in "".join(events)
 
 
+@pytest.mark.asyncio
+async def test_verified_showcase_answers_and_multi_item_cart(
+    test_data: dict[str, Any], fake_db: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NVIDIA_API_KEY", "")
+    get_settings.cache_clear()
+    sid, rid = test_data["session_id"], test_data["restaurant_id"]
+    fake_db.seed("menu_items", [
+        {
+            "id": str(uuid4()), "restaurant_id": str(rid), "name": name, "category": category, "price": price,
+            "is_veg": True, "is_spicy": False, "is_available": True,
+        }
+        for name, category, price in (
+            ("Butter Naan", "Breads", 50), ("Garlic Naan", "Breads", 60), ("Mix Veg Curry", "Main Course", 180),
+            ("Fresh Lime Soda", "Beverages", 60), ("Mango Lassi", "Beverages", 80),
+        )
+    ])
+
+    async def ask(question: str) -> str:
+        frames = [frame async for frame in stream_orchestrator_chat(
+            session_id=sid, restaurant_id=rid, table_number=4, customer_id=None,
+            character="doraemon", user_message=question,
+        )]
+        return "\n".join(
+            frame.splitlines()[0] + " " + json.dumps(json.loads(frame.splitlines()[1][6:]), ensure_ascii=False)
+            for frame in frames
+        )
+
+    recommendation = await ask(
+        "Choose one main and one drink from Mix Veg Curry, Mango Lassi, and Fresh Lime Soda. Keep the total at or below ₹250."
+    )
+    assert "event: draft" not in recommendation
+    assert "Mix Veg Curry" in recommendation and "Fresh Lime Soda" in recommendation and "₹240.00" in recommendation
+    assert "Aha, dost!" in recommendation
+
+    comparison = await ask(
+        "Which combination is under ₹250: Mix Veg Curry with Fresh Lime Soda, or Mix Veg Curry with Mango Lassi?"
+    )
+    assert "₹240.00 (within budget)" in comparison and "₹260.00 (outside your budget)" in comparison
+    price = await ask("How much would 2 Butter Naan and 1 Mango Lassi cost? This is a price question only.")
+    assert "Total ₹180.00" in price
+    assert "event: draft" not in price
+    price_only = await ask("Do not add Mango Lassi. Just tell me its price.")
+    assert "Mango Lassi is ₹80.00" in price_only and "event: draft" not in price_only
+    assert "₹80.00" in await ask("What does the Mangoo Lasi cost?")
+    unavailable = await ask("Do you serve Dragon Volcano Pizza? If not, recommend something real.")
+    assert "couldn’t find dragon volcano pizza" in unavailable
+    allergy = await ask("Is Mango Lassi safe for a peanut allergy?")
+    assert "Please ask staff" in allergy
+
+    edits = await ask("Add 2 Butter Naan and 1 Mango Lassi to my cart.")
+    assert "event: draft" in edits
+    assert [(item.name, item.qty) for item in get_current_draft(sid, rid).items] == [
+        ("Butter Naan", 2), ("Mango Lassi", 1),
+    ]
+    assert "Total ₹180.00" in edits
+
+    ambiguous = await ask("Add one naan to the cart.")
+    assert "Which would you like" in ambiguous and "Garlic Naan" in ambiguous
+    unknown = await ask("Add 2 Butter Naan and 1 Dragon Volcano Pizza to my cart.")
+    assert "Your cart is unchanged" in unknown and "event: draft" not in unknown
+    assert get_current_draft(sid, rid).items[0].qty == 2
+
+    conflicting_note = await ask("Add one more Butter Naan with extra butter.")
+    assert "one kitchen note for all portions" in conflicting_note and "event: draft" not in conflicting_note
+    assert get_current_draft(sid, rid).items[0].qty == 2
+    assert "event: draft" in await ask("Add one Garlic Naan with no butter.")
+    second_note = await ask("Add one more Garlic Naan with extra butter.")
+    assert "one kitchen note for all portions" in second_note and "event: draft" not in second_note
+    naan = next(item for item in get_current_draft(sid, rid).items if item.name == "Garlic Naan")
+    assert naan.qty == 1 and naan.instructions == "no butter"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_read_only_model_cannot_mutate_and_unverified_claim_never_becomes_reply(
+    test_data: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NVIDIA_API_KEY", "test-key")
+    monkeypatch.setenv("NIM_STREAM", "false")
+    get_settings.cache_clear()
+    sid, rid = test_data["session_id"], test_data["restaurant_id"]
+    route = respx.post(get_settings().nvidia_endpoint).mock(side_effect=[
+        httpx.Response(200, json={"choices": [{"message": {"tool_calls": [{
+            "id": "call_add", "type": "function",
+            "function": {"name": "add_item", "arguments": '{"name":"Chicken Ramen","qty":2}'},
+        }]}}]}),
+        httpx.Response(200, json={"choices": [{"message": {"content": "Your cart has 2 Chicken Ramen now."}}]}),
+    ])
+
+    async def ask(question: str) -> str:
+        return "".join([frame async for frame in stream_orchestrator_chat(
+            session_id=sid, restaurant_id=rid, table_number=4, customer_id=None,
+            character="doraemon", user_message=question,
+        )])
+
+    reply = await ask("Would you pick something tasty for dinner?")
+    assert "Your cart is unchanged" in reply and "event: draft" not in reply
+    payload = json.loads(route.calls[0].request.content)
+    assert "add_item" not in {tool["function"]["name"] for tool in payload["tools"]}
+    assert "YOU ARE: Doraemon" in payload["messages"][0]["content"]
+    assert "22nd-century robot cat" in payload["messages"][0]["content"]
+
+    reply = await ask("Add the usual to my cart.")
+    assert "Your cart is unchanged" in reply and "2 Chicken Ramen" not in reply
+    assert not get_current_draft(sid, rid).items
+
+
 # ── 5. REST API SSE Route ─────────────────────────────────────────────────────
 
 def test_rest_chat_endpoint_sse(test_data: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:

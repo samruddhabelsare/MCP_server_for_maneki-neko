@@ -36,7 +36,13 @@ from maneki.circuit_breaker import AsyncCircuitBreaker, CircuitBreakerError
 from maneki.config import get_settings
 from maneki.errors import ManekiError, ValidationError
 from maneki.models import SessionContext
-from maneki.services.cart_intent import exact_catalog_match, find_cart_intent
+from maneki.services.cart_intent import (
+    allowed_cart_tools,
+    catalog_adds,
+    exact_catalog_match,
+    find_cart_intent,
+    is_item_list,
+)
 from maneki.services.conversations import (
     ReplyTurn,
     load_messages,
@@ -70,8 +76,9 @@ from maneki.services.menu import (
     search_menu as svc_search_menu,
 )
 from maneki.services.orders import get_customer_order_history, get_latest_active_order
-from maneki.services.personas import build_system_prompt
+from maneki.services.personas import build_system_prompt, voice_waiter_reply
 from maneki.services.recommend import recommend_dishes as svc_recommend_dishes
+from maneki.services.waiter_menu import grounded_menu_reply, is_grounded_menu_request
 
 logger = logging.getLogger("maneki.orchestrator")
 timing_logger = logging.getLogger("maneki.timing")
@@ -333,6 +340,10 @@ CUSTOMER_TOOLS: list[dict[str, Any]] = [
 ]
 
 DRAFT_MUTATING_TOOLS = {"add_item", "remove_item", "set_quantity", "clear_order"}
+UNVERIFIED_CART_CLAIM = re.compile(
+    r"\b(?:i(?:'ve| have)? (?:just )?(?:added|removed|updated|cleared)|(?:has been|is now) (?:added|removed|updated))\b",
+    re.IGNORECASE,
+)
 
 
 # ── Tool Execution Service ────────────────────────────────────────────────────
@@ -417,12 +428,32 @@ async def execute_tool_call(
                 return {"ok": True, "draft": formatted}
 
             elif name == "add_item":
+                item_name = str(args.get("name", ""))
+                instructions = str(args.get("instructions", "")).strip()[:200]
+                if instructions:
+                    snapshot = (
+                        find_open_draft(session.session_id, session.restaurant_id, draft_id)
+                        if draft_id is not None else get_current_draft(session.session_id, session.restaurant_id)
+                    )
+                    if snapshot is not None and any(
+                        item.name.casefold() == item_name.casefold()
+                        and item.instructions.strip().casefold() != instructions.casefold()
+                        for item in snapshot.items
+                    ):
+                        return {
+                            "ok": False,
+                            "error": "conflicting_prep_note",
+                            "message": (
+                                f"The cart keeps one kitchen note for all portions of {item_name}. "
+                                "I left it unchanged. You can edit the note in the cart or ask staff for separate preparation."
+                            ),
+                        }
                 added_draft = svc_add_item(
                     session_id=session.session_id,
                     restaurant_id=session.restaurant_id,
-                    name=str(args.get("name", "")),
+                    name=item_name,
                     qty=validated_quantity(1, default=1),
-                    instructions=str(args.get("instructions", "")),
+                    instructions=instructions,
                     draft_id=draft_id,
                 )
                 formatted = format_draft(added_draft)
@@ -548,15 +579,20 @@ async def execute_tool_call(
     timeout_s = get_settings().tool_timeout_s
     try:
         if session_lock is not None:
-            async with session_lock:
-                result, updated_draft = await asyncio.wait_for(_run(), timeout=timeout_s)
+            async def run_mutation() -> tuple[dict[str, Any], dict[str, Any] | None]:
+                async with session_lock:
+                    return await _run()
+
+            # The database thread cannot be cancelled safely. Keep its lock until
+            # it completes, even if the guest disconnects, and report only its result.
+            result, updated_draft = await asyncio.shield(_track_task(asyncio.create_task(run_mutation())))
         else:
             result, updated_draft = await asyncio.wait_for(_run(), timeout=timeout_s)
     except TimeoutError:
         result = {
             "ok": False,
             "error": "tool_timeout",
-            "message": f"Tool '{name}' timed out after {timeout_s}s.",
+            "message": "That check took too long. Please try again.",
         }
         updated_draft = None
 
@@ -756,32 +792,59 @@ async def stream_orchestrator_chat(
         _pending_session_writes[sid] = task
         return task
 
-    local_reply = None
-    local_draft = None
-    local_tool_result = None
-    local_tool_name = None
+    local_reply: str | None = None
+    local_draft: dict[str, Any] | None = None
+    local_tools: list[tuple[str, dict[str, Any]]] = []
+    menu_catalog = None
+    permitted = allowed_cart_tools(user_message)
     route = "model"
     if CONFIRM_ONLY.fullmatch(" ".join(user_message.split())):
         local_reply = "Tap Confirm Order on your screen when you’re ready to send your cart to the kitchen."
         route = "confirm_guidance"
-    else:
+    elif permitted or is_grounded_menu_request(user_message):
+        try:
+            menu_catalog = await asyncio.to_thread(load_menu, rid)
+        except Exception:
+            logger.warning("Could not load menu for direct waiter routing", exc_info=True)
+        if not permitted:
+            local_reply = grounded_menu_reply(user_message, menu_catalog or [])
+            route = "verified_menu"
+
+    if local_reply is None and permitted and menu_catalog is not None:
+        edits = [("add_item", item) for item in catalog_adds(user_message, menu_catalog) or []]
         intent = find_cart_intent(user_message)
-        if intent is not None:
+        if not edits and intent is not None:
             action, args = intent
-            try:
-                menu = await asyncio.to_thread(load_menu, rid)
-                name = exact_catalog_match(args["name"], menu)
-            except Exception:
-                logger.warning("Could not load menu for direct cart routing", exc_info=True)
-                name = None
+            name = exact_catalog_match(args["name"], menu_catalog)
             if name is not None:
-                args["name"] = name
-                local_tool_result, _, local_draft = await execute_tool_call(action, args, session_ctx, draft_id)
-                local_tool_name = action
-                local_reply = _describe_cart(local_draft) if local_draft is not None else local_tool_result["message"]
-                route = "exact_cart"
+                edits.append((action, {**args, "name": name}))
+            elif action == "add_item":
+                variants = [item.name for item in menu_catalog if args["name"] in item.name.casefold()]
+                if len(variants) > 1:
+                    local_reply = f"Which would you like: {', '.join(variants[:5])}? I haven’t changed your cart."
+                    route = "clarify_cart"
+
+        if "add_item" in permitted and not edits and is_item_list(user_message):
+            local_reply = "I couldn’t match every item. Please use the full names from your Menu tab. Your cart is unchanged."
+            route = "clarify_cart"
+
+        if edits:
+            route = "exact_cart"
+            errors = []
+            for action, args in edits:
+                result, _, updated_draft = await execute_tool_call(action, args, session_ctx, draft_id)
+                local_tools.append((action, result))
+                if updated_draft is None:
+                    errors.append(result["message"])
+                    break
+                local_draft = updated_draft
+                draft_id = UUID(updated_draft["draft_id"])
+            if local_draft is not None:
+                errors.append(_describe_cart(local_draft))
+            local_reply = " ".join(errors)
 
     if local_reply is not None:
+        local_reply = voice_waiter_reply(character, user_message, local_reply)
         started_write = start_user_write()
         if local_draft is not None:
             yield _format_sse("draft", {"draft": local_draft})
@@ -793,11 +856,11 @@ async def stream_orchestrator_chat(
         yield _format_sse("done", done)
         with contextlib.suppress(Exception):
             await started_write
-            if local_tool_result is not None:
-                await asyncio.to_thread(
-                    save_message, sid, rid, "tool", json.dumps(local_tool_result, ensure_ascii=False),
-                    tool_name=local_tool_name,
-                )
+            if local_tools:
+                await asyncio.to_thread(save_messages, sid, rid, [
+                    {"role": "tool", "tool_name": name, "content": json.dumps(result, ensure_ascii=False)}
+                    for name, result in local_tools
+                ])
             await asyncio.to_thread(save_message, sid, rid, "assistant", local_reply)
         return
 
@@ -837,6 +900,8 @@ async def stream_orchestrator_chat(
             return {"guest": True, "name": "Guest"}
 
     async def _load_menu_items() -> list[Any]:
+        if menu_catalog is not None:
+            return menu_catalog
         try:
             return await asyncio.to_thread(load_menu, rid, False)
         except Exception:
@@ -953,6 +1018,10 @@ async def stream_orchestrator_chat(
     nim_rounds = 0
     ttft_ms: float | None = None
     tool_writes: list[asyncio.Task[Any]] = []
+    visible_tools = [
+        tool for tool in CUSTOMER_TOOLS
+        if tool["function"]["name"] not in DRAFT_MUTATING_TOOLS or tool["function"]["name"] in permitted
+    ]
 
     nim_headers = {
         "Authorization": f"Bearer {cfg.nvidia_api_key}",
@@ -967,7 +1036,7 @@ async def stream_orchestrator_chat(
         payload: dict[str, Any] = {
             "model": cfg.nvidia_model,
             "messages": messages,
-            "tools": CUSTOMER_TOOLS,
+            "tools": visible_tools,
             "tool_choice": "auto",
             "temperature": 0.2,
             "max_tokens": cfg.nim_max_tokens,
@@ -1006,10 +1075,11 @@ async def stream_orchestrator_chat(
                             if ttft_ms is None:
                                 ttft_ms = round((time.monotonic() - t_start) * 1000, 1)
                                 timing["ttft_ms"] = ttft_ms
-                            if not text_in_this_round and not previous_ended_with_space and not text_delta[0].isspace():
-                                yield _format_sse("token", {"token": " "})
-                            previous_ended_with_space = text_delta[-1].isspace()
-                            yield _format_sse("token", {"token": text_delta})
+                            if not permitted:
+                                if not text_in_this_round and not previous_ended_with_space and not text_delta[0].isspace():
+                                    yield _format_sse("token", {"token": " "})
+                                previous_ended_with_space = text_delta[-1].isspace()
+                                yield _format_sse("token", {"token": text_delta})
                             text_in_this_round += text_delta
 
                     # Success — close/reset circuit breaker on clean stream completion
@@ -1145,11 +1215,18 @@ async def stream_orchestrator_chat(
             msg_obj = choice.get("message", {})
             tool_calls_in_this_round = msg_obj.get("tool_calls") or []
             text_in_this_round = msg_obj.get("content") or ""
-            if not tool_calls_in_this_round and text_in_this_round:
+            if not permitted and not tool_calls_in_this_round and text_in_this_round:
                 yield _format_sse("token", {"token": text_in_this_round})
 
         if not tool_calls_in_this_round:
             final_text_accumulated = text_in_this_round.strip()
+            if permitted:
+                final_text_accumulated = voice_waiter_reply(
+                    character, user_message, "Your cart is unchanged. Which menu item and quantity would you like?",
+                )
+                yield _format_sse("token", {"token": final_text_accumulated})
+            elif UNVERIFIED_CART_CLAIM.search(final_text_accumulated):
+                final_text_accumulated = voice_waiter_reply(character, user_message, "Your cart is unchanged.")
             break
 
         for index, call in enumerate(tool_calls_in_this_round):
@@ -1173,7 +1250,10 @@ async def stream_orchestrator_chat(
             except (TypeError, ValueError):
                 args = None
             started = time.monotonic()
-            if isinstance(args, dict):
+            if name in DRAFT_MUTATING_TOOLS and name not in permitted:
+                result = {"ok": False, "error": "cart_edit_not_requested", "message": "Your cart is unchanged."}
+                mutated, draft = True, None
+            elif isinstance(args, dict):
                 result, mutated, draft = await execute_tool_call(name, args, session_ctx, draft_id)
             else:
                 result = {"ok": False, "error": "invalid_arguments", "message": "I couldn’t read that request."}
@@ -1210,7 +1290,7 @@ async def stream_orchestrator_chat(
             timing.setdefault("first_draft_ms", round((time.monotonic() - t_start) * 1000, 1))
             yield _format_sse("draft", {"draft": latest_draft})
 
-        if all(mutated for _, _, mutated, _ in results):
+        if any(mutated for _, _, mutated, _ in results):
             messages_to_diner = [
                 result["message"] for _, result, _, _ in results
                 if not result.get("ok") and result.get("message")
@@ -1222,11 +1302,14 @@ async def stream_orchestrator_chat(
                 messages_to_diner.append(_describe_cart(latest_draft))
             final_text_accumulated = " ".join(dict.fromkeys(messages_to_diner))
             if final_text_accumulated:
+                final_text_accumulated = voice_waiter_reply(character, user_message, final_text_accumulated)
                 yield _format_sse("token", {"token": final_text_accumulated})
             break
 
     if not final_text_accumulated.strip():
-        final_text_accumulated = "I couldn’t verify that request. Please check your cart or try asking again."
+        final_text_accumulated = voice_waiter_reply(
+            character, user_message, "I couldn’t verify that request. Please check your cart or try asking again.",
+        )
         yield _format_sse("token", {"token": final_text_accumulated})
 
     # ── 9. Collect timing and emit done event ────────────────────────────────
