@@ -25,7 +25,6 @@ import logging
 import time
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
-from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -74,7 +73,12 @@ from maneki.services.orders import (
     mark_billed,
     require_session_order,
 )
-from maneki.services.sessions import create_session, get_session, invalidate_session_cache
+from maneki.services.sessions import (
+    create_session,
+    get_session,
+    invalidate_session_cache,
+    mark_table_verified,
+)
 from maneki.services.token import issue_token, verify_table_pass, verify_token
 from maneki.staff_api import (
     PaymentMethod,
@@ -279,9 +283,15 @@ def seat_visit(
                 .eq("table_number", session.table_number).eq("is_active", True).limit(1).execute().data)
         if not rows:
             raise ForbiddenError("This table is no longer available.")
-        get_db().table("sessions").update({"seated_at": datetime.now(UTC).isoformat()}).eq("id", str(id)).execute()
-        invalidate_session_cache(id)
+        if not mark_table_verified(id, session.restaurant_id, session.table_number):
+            raise SessionExpiredError()
     return ok(table_verified=True)
+
+
+@router.get("/sessions/{id}/table-verification", tags=["sessions"])
+def table_verification(id: UUID, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    session = _verify_session_access(id, authorization, fresh=True)
+    return ok(table_verified=_is_seated(session))
 
 
 @router.get("/sessions/{id}/voice-access", tags=["sessions"])
@@ -483,7 +493,7 @@ def _require_seated(session: Session) -> None:
         raise ManekiError("Enter a table pass from staff to continue.", code="table_pass_required", status=403)
 
 
-def _verify_session_access(session_id: UUID, authorization: str | None) -> Session:
+def _verify_session_access(session_id: UUID, authorization: str | None, *, fresh: bool = False) -> Session:
     """Require a valid HMAC-signed session token and return the active session.
 
     The ``Authorization: Bearer <token>`` header is **mandatory**.  The token
@@ -503,7 +513,7 @@ def _verify_session_access(session_id: UUID, authorization: str | None) -> Sessi
     if token_session_id != session_id:
         raise UnauthorizedError("Token session ID does not match the requested session")
 
-    return get_session(session_id)
+    return get_session(session_id, fresh=fresh)
 
 
 def _verified_phone(access_token: str) -> str:

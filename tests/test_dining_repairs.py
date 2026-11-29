@@ -13,6 +13,7 @@ from maneki.models import Session
 from maneki.services.conversations import REPLY_TURN_EVENT, ReplyTurn, save_reply_turn
 from maneki.services.staff_passwords import hash_staff_pin, verify_staff_pin
 from maneki.services.token import issue_table_pass
+from maneki.staff_api import Staff, staff_identity
 from tests.conftest import FakeSupabase
 
 
@@ -56,6 +57,52 @@ def test_session_creation_limit_is_enforced() -> None:
     for _ in range(60):
         assert client.post("/sessions", json=body).status_code == 404
     assert client.post("/sessions", json=body).status_code == 429
+
+
+def test_staff_approves_only_the_selected_guest_visit(
+    fake_db: FakeSupabase, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TABLE_PASSES_REQUIRED", "true")
+    get_settings.cache_clear()
+    restaurant, another_restaurant = uuid4(), uuid4()
+    fake_db.seed("restaurant_tables", [
+        {"id": str(uuid4()), "restaurant_id": str(rid), "table_number": number, "is_active": True}
+        for rid, number in [(restaurant, 4), (restaurant, 5), (another_restaurant, 4)]
+    ])
+    client = TestClient(app)
+    body = {"restaurant_id": str(restaurant), "table_number": 4, "guest": True}
+    guest = client.post("/sessions", json=body).json()
+    other_guest = client.post("/sessions", json=body).json()
+    sid = guest["session_id"]
+    guest_auth = {"Authorization": "Bearer " + guest["session_token"]}
+    other_guest_auth = {"Authorization": "Bearer " + other_guest["session_token"]}
+    status_url = f"/sessions/{sid}/table-verification"
+    approval_url = f"/staff/tables/4/visits/{sid}/verify"
+    assert client.get(status_url).status_code == 401
+    assert client.get(status_url, headers=other_guest_auth).status_code == 401
+    assert client.get(status_url, headers=guest_auth).json()["table_verified"] is False
+    assert client.post(approval_url).status_code == 401
+
+    staff = Staff(id=uuid4(), restaurant_id=restaurant, username="staff", role="kds")
+    monkeypatch.setitem(app.dependency_overrides, staff_identity, lambda: staff)
+    assert client.post(approval_url).status_code == 403
+    staff.role = "admin"
+    staff.restaurant_id = another_restaurant
+    assert client.post(approval_url).status_code == 404
+    staff.restaurant_id = restaurant
+    assert client.post(f"/staff/tables/5/visits/{sid}/verify").status_code == 404
+    assert client.post(approval_url).json() == {"table_verified": True}
+    assert client.get(status_url, headers=guest_auth).json()["table_verified"] is True
+    assert client.get(f"/sessions/{sid}/voice-access", headers=guest_auth).status_code == 200
+    assert client.get(f"/sessions/{other_guest['session_id']}/table-verification",
+                      headers=other_guest_auth).json()["table_verified"] is False
+    first = fake_db.table("sessions").select("seated_at").eq("id", sid).execute().data[0]["seated_at"]
+    assert client.post(approval_url).status_code == 200
+    assert fake_db.table("sessions").select("seated_at").eq("id", sid).execute().data[0]["seated_at"] == first
+    fake_db.table("sessions").update({"expires_at": (datetime.now(UTC) - timedelta(minutes=1)).isoformat()}).eq(
+        "id", other_guest["session_id"],
+    ).execute()
+    assert client.post(f"/staff/tables/4/visits/{other_guest['session_id']}/verify").status_code == 404
 
 
 @pytest.mark.asyncio

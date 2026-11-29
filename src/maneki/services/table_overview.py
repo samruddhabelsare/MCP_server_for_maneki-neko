@@ -36,6 +36,7 @@ class Visit:
     character: str | None = None
     chat_events: list[dict[str, Any]] = field(default_factory=list)
     reply_turn: dict[str, Any] | None = None
+    pending_verification: dict[str, str] | None = None
 
     def record_activity(self, value: str | None) -> None:
         if value:
@@ -140,6 +141,7 @@ def _collect_activity(
     db = get_db()
     rid = str(restaurant_id)
     cutoff = now - timedelta(minutes=ACTIVITY_MINUTES)
+    show_guest_verification = not include_chat and get_settings().table_passes_required
 
     configured = {
         row["table_number"]: row
@@ -147,7 +149,7 @@ def _collect_activity(
     }
     visits: dict[int, dict[str, Visit]] = defaultdict(dict)
 
-    columns = "id,table_number,created_at,order_drafts(items,updated_at)"
+    columns = "id,table_number,created_at,seated_at,order_drafts(items,updated_at)"
     if include_chat:
         columns += ",character,expires_at," + CHAT_COLUMNS
     query = (
@@ -162,6 +164,12 @@ def _collect_activity(
         active += ",chat.not.is.null"
     for session in _rows(query.or_(active)):
         visit = Visit(has_recent_activity=True)
+        if (
+            show_guest_verification and session.get("seated_at") is None
+            and configured.get(session["table_number"], {}).get("is_active")
+        ):
+            sid = session["id"]
+            visit.pending_verification = {"session_id": sid, "code": sid[-6:].upper()}
         visit.record_activity(session["created_at"])
         if include_chat:
             _record_session(visit, session)
@@ -237,7 +245,10 @@ def load_table_overview(restaurant_id: UUID) -> dict[str, Any]:
             "table_number": number,
             "label": table.get("label"),
             "is_enabled": table.get("is_active"),
-            "visits": [visit.summary() for visit in recent_first],
+            "visits": [
+                {**visit.summary(), "pending_verification": visit.pending_verification}
+                for visit in recent_first
+            ],
         })
     return {"as_of": now, "activity_minutes": ACTIVITY_MINUTES, "tables": tables}
 

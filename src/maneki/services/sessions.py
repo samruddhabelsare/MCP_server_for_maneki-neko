@@ -20,7 +20,7 @@ from maneki.errors import SessionExpiredError, SessionNotFoundError
 from maneki.models import Session
 
 
-def get_session(session_id: UUID | str) -> Session:
+def get_session(session_id: UUID | str, *, fresh: bool = False) -> Session:
     """Retrieve an active, unexpired session by ID.
 
     Raises:
@@ -32,7 +32,7 @@ def get_session(session_id: UUID | str) -> Session:
 
     # Check cache first
     cache_key = f"session:{sid}"
-    cached = session_cache.get(cache_key)
+    cached = None if fresh else session_cache.get(cache_key)
     if cached is not None:
         session = cast(Session, cached)
         # Always re-verify expires_at on cache hit
@@ -77,8 +77,28 @@ def get_session(session_id: UUID | str) -> Session:
 
 
 def invalidate_session_cache(session_id: UUID | str) -> None:
-    """Invalidate a session from the cache (call after confirm/expiry)."""
+    """Invalidate a session after a change."""
     session_cache.invalidate(f"session:{session_id}")
+
+
+def mark_table_verified(session_id: UUID, restaurant_id: UUID, table_number: int) -> bool:
+    """Verify only the selected, unexpired visit and keep repeat approvals safe."""
+    now = datetime.now(UTC).isoformat()
+    sid, rid = str(session_id), str(restaurant_id)
+    db = get_db()
+    updated = (
+        db.table("sessions").update({"seated_at": now}).eq("id", sid).eq("restaurant_id", rid)
+        .eq("table_number", table_number).gt("expires_at", now).is_("seated_at", "null").execute().data
+    )
+    if not updated:
+        rows = (
+            db.table("sessions").select("seated_at").eq("id", sid).eq("restaurant_id", rid)
+            .eq("table_number", table_number).gt("expires_at", now).limit(1).execute().data
+        )
+        if not rows or not cast(dict[str, Any], rows[0]).get("seated_at"):
+            return False
+    invalidate_session_cache(session_id)
+    return True
 
 
 def create_session(

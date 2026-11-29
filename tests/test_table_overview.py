@@ -9,12 +9,15 @@ from fastapi.testclient import TestClient
 from postgrest import SyncPostgrestClient
 
 from maneki import staff_api
+from maneki.config import get_settings
 from maneki.main import app
 from maneki.services import table_overview
 from maneki.staff_api import Staff, StaffRole, staff_identity
 
 
 def test_table_view_keeps_drafts_and_visit_balances_separate(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TABLE_PASSES_REQUIRED", "true")
+    get_settings.cache_clear()
     restaurant = uuid4()
     now = datetime.now(UTC)
     recent = (now - timedelta(minutes=3)).isoformat()
@@ -86,12 +89,14 @@ def test_table_view_keeps_drafts_and_visit_balances_separate(monkeypatch: pytest
     assert set(tables) == {3, 4, 5, 6}
     newer, older = tables[3]["visits"]
     assert newer["has_recent_activity"] is True
+    assert newer["pending_verification"] == {"session_id": "new-visit", "code": "-VISIT"}
     assert newer["draft_items"] == [{"name": "Matcha", "qty": 2}]
     assert newer["draft_total"] == 301
     assert newer["amount_due"] == 80.30
     assert [order["status"] for order in newer["orders"]] == ["preparing", "pending"]
     assert newer["requests"][0]["kind"] == "staff"
     assert older["has_recent_activity"] is False
+    assert older["pending_verification"] is None
     assert older["amount_due"] == 320
     assert older["requests"][0]["payment_method"] == "upi"
     assert tables[4]["visits"] == [] and tables[4]["is_enabled"] is False

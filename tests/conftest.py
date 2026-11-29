@@ -107,6 +107,10 @@ class FakeQueryBuilder:
         self._filters.append((col, ("gte", value)))
         return self
 
+    def gt(self, col: str, value: Any) -> FakeQueryBuilder:
+        self._filters.append((col, ("gt", value)))
+        return self
+
     def limit(self, n: int) -> FakeQueryBuilder:
         self._limit = n
         return self
@@ -124,6 +128,8 @@ class FakeQueryBuilder:
                     rows = [r for r in rows if r.get(col) in val or str(r.get(col)) in [str(v) for v in val]]
                 elif op == "gte":
                     rows = [r for r in rows if r.get(col) is not None and r.get(col) >= val]
+                elif op == "gt":
+                    rows = [r for r in rows if r.get(col) is not None and r.get(col) > val]
                 elif op == "lte":
                     rows = [r for r in rows if r.get(col) is not None and r.get(col) <= val]
                 elif op == "ilike":

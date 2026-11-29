@@ -21,6 +21,7 @@ from maneki.services.bots import table_bot
 from maneki.services.conversations import TABLE_CHAT_HOURS, load_messages, load_table_messages
 from maneki.services.menu import invalidate_menu_cache
 from maneki.services.personas import TABLE_PERSONAS
+from maneki.services.sessions import mark_table_verified
 from maneki.services.staff_passwords import hash_staff_pin, verify_staff_pin
 from maneki.services.table_overview import load_bill_previews, load_bot_tables, load_table_overview
 from maneki.services.token import issue_table_pass
@@ -122,14 +123,29 @@ def login(request: Request, payload: StaffLogin) -> dict[str, Any]:
 @router.post("/table-passes/{table_number}")
 def table_pass(table_number: Annotated[int, Field(ge=1)], staff: StaffIdentity) -> dict[str, Any]:
     require_staff_scope(staff, staff.restaurant_id, "admin", "kds")
+    _require_active_table(staff.restaurant_id, table_number)
+    token, expires_at = issue_table_pass(staff.restaurant_id, table_number)
+    return {"table_pass": token, "expires_at": expires_at}
+
+
+def _require_active_table(restaurant_id: UUID, table_number: int) -> None:
     rows = (
-        get_db().table("restaurant_tables").select("id").eq("restaurant_id", str(staff.restaurant_id))
+        get_db().table("restaurant_tables").select("id").eq("restaurant_id", str(restaurant_id))
         .eq("table_number", table_number).eq("is_active", True).limit(1).execute().data
     )
     if not rows:
         raise ManekiError("Select an active table.", status=404, code="table_unavailable")
-    token, expires_at = issue_table_pass(staff.restaurant_id, table_number)
-    return {"table_pass": token, "expires_at": expires_at}
+
+
+@router.post("/tables/{table_number}/visits/{session_id}/verify")
+def verify_table_visit(
+    table_number: Annotated[int, Field(ge=1)], session_id: UUID, staff: StaffIdentity,
+) -> dict[str, Any]:
+    require_staff_scope(staff, staff.restaurant_id, "admin")
+    _require_active_table(staff.restaurant_id, table_number)
+    if not mark_table_verified(session_id, staff.restaurant_id, table_number):
+        raise ManekiError("This visit is unavailable. Refresh Live Tables.", status=404, code="visit_unavailable")
+    return {"table_verified": True}
 
 
 @router.get("/orders")
