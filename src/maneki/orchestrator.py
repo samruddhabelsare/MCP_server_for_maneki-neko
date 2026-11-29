@@ -23,6 +23,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
@@ -33,9 +34,10 @@ import httpx
 
 from maneki.circuit_breaker import AsyncCircuitBreaker, CircuitBreakerError
 from maneki.config import get_settings
-from maneki.errors import ManekiError
+from maneki.errors import ManekiError, ValidationError
 from maneki.models import SessionContext
-from maneki.services.conversations import load_messages, save_message
+from maneki.services.cart_intent import exact_catalog_match, find_cart_intent
+from maneki.services.conversations import load_messages, save_message, save_messages
 from maneki.services.customers import get_customer_context as svc_get_customer_context
 from maneki.services.drafts import (
     add_item as svc_add_item,
@@ -44,6 +46,7 @@ from maneki.services.drafts import (
     clear_draft as svc_clear_draft,
 )
 from maneki.services.drafts import (
+    find_open_draft,
     format_draft,
     get_current_draft,
 )
@@ -56,10 +59,7 @@ from maneki.services.drafts import (
 from maneki.services.menu import (
     get_menu_item as svc_get_menu_item,
 )
-from maneki.services.menu import (
-    load_menu,
-    load_menu_categories,
-)
+from maneki.services.menu import load_menu
 from maneki.services.menu import (
     search_menu as svc_search_menu,
 )
@@ -71,6 +71,12 @@ logger = logging.getLogger("maneki.orchestrator")
 timing_logger = logging.getLogger("maneki.timing")
 
 MAX_TOOL_ITERATIONS = 5
+
+CONFIRM_ONLY = re.compile(
+    r"(?:(?:yes|okay|ok|please)\s+)*(?:confirm|place|submit|send)(?: and (?:confirm|place))?\s+"
+    r"(?:(?:my|the|our|this)\s+)?order(?:\s+to (?:the )?kitchen)?(?:\s+(?:please|now|right now))*[.!?]*",
+    re.IGNORECASE,
+)
 
 # ── NIM circuit breaker ─────────────────────────────────────────────────────────────────
 # Async-native circuit breaker for streaming calls.
@@ -329,6 +335,7 @@ async def execute_tool_call(
     name: str,
     args: dict[str, Any],
     session: SessionContext,
+    draft_id: UUID | None = None,
 ) -> tuple[dict[str, Any], bool, dict[str, Any] | None]:
     """Execute a customer MCP tool with strict session binding and timeout.
 
@@ -340,6 +347,12 @@ async def execute_tool_call(
     """
     is_mutation = name in DRAFT_MUTATING_TOOLS
     session_lock = _get_session_lock(str(session.session_id)) if is_mutation else None
+
+    def validated_quantity(minimum: int, default: int | None = None) -> int:
+        qty = args.get("qty", default)
+        if type(qty) is not int or qty < minimum:
+            raise ValidationError("Please specify a whole-number quantity.")
+        return qty
 
     def _sync_exec() -> dict[str, Any]:
         nonlocal is_mutation
@@ -402,8 +415,9 @@ async def execute_tool_call(
                     session_id=session.session_id,
                     restaurant_id=session.restaurant_id,
                     name=str(args.get("name", "")),
-                    qty=int(args.get("qty", 1)),
+                    qty=validated_quantity(1, default=1),
                     instructions=str(args.get("instructions", "")),
+                    draft_id=draft_id,
                 )
                 formatted = format_draft(added_draft)
                 updated_draft_holder[0] = formatted
@@ -418,6 +432,7 @@ async def execute_tool_call(
                     session_id=session.session_id,
                     restaurant_id=session.restaurant_id,
                     name=str(args.get("name", "")),
+                    draft_id=draft_id,
                 )
                 formatted = format_draft(draft)
                 updated_draft_holder[0] = formatted
@@ -432,7 +447,8 @@ async def execute_tool_call(
                     session_id=session.session_id,
                     restaurant_id=session.restaurant_id,
                     name=str(args.get("name", "")),
-                    qty=int(args.get("qty", 0)),
+                    qty=validated_quantity(0),
+                    draft_id=draft_id,
                 )
                 formatted = format_draft(draft)
                 updated_draft_holder[0] = formatted
@@ -446,6 +462,7 @@ async def execute_tool_call(
                 draft = svc_clear_draft(
                     session_id=session.session_id,
                     restaurant_id=session.restaurant_id,
+                    draft_id=draft_id,
                 )
                 formatted = format_draft(draft)
                 updated_draft_holder[0] = formatted
@@ -512,9 +529,9 @@ async def execute_tool_call(
 
         except ManekiError as exc:
             return exc.to_dict()
-        except Exception as exc:
+        except Exception:
             logger.exception("Unexpected error in tool %s", name)
-            return {"ok": False, "error": "internal_error", "message": str(exc)}
+            return {"ok": False, "error": "internal_error", "message": "I couldn’t verify that action. Please check your cart."}
 
     # Run with lock (mutations) and timeout
     async def _run() -> tuple[dict[str, Any], dict[str, Any] | None]:
@@ -585,7 +602,7 @@ async def _stream_nim(
                         try:
                             tc["function"]["arguments"] = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                         except Exception:
-                            tc["function"]["arguments"] = {}
+                            tc["function"]["arguments"] = None
                         tool_calls.append(tc)
                     yield "", tool_calls
                 else:
@@ -636,7 +653,7 @@ async def _stream_nim(
                 try:
                     tc["function"]["arguments"] = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                 except Exception:
-                    tc["function"]["arguments"] = {}
+                    tc["function"]["arguments"] = None
                 tool_calls.append(tc)
             yield "", tool_calls
         else:
@@ -664,7 +681,7 @@ async def _stream_nim(
                             try:
                                 fn["arguments"] = json.loads(raw_args)
                             except Exception:
-                                fn["arguments"] = {}
+                                fn["arguments"] = None
                         normalised.append(tc)
                     if content:
                         yield content, None
@@ -686,6 +703,7 @@ async def stream_orchestrator_chat(
     customer_id: UUID | str | None,
     character: str,
     user_message: str,
+    draft_id: UUID | None = None,
 ) -> AsyncGenerator[str, None]:
     """Execute the AI waiter tool loop and stream SSE events to the browser.
 
@@ -720,19 +738,57 @@ async def stream_orchestrator_chat(
         with contextlib.suppress(Exception):
             await pending_prior
 
-    # ── 1. Persist incoming user message (concurrent with setup) ─────────────
-    user_save_task = _track_task(
-        asyncio.create_task(
-            asyncio.to_thread(
-                save_message,
-                session_id=sid,
-                restaurant_id=rid,
-                role="user",
-                content=user_message,
-            )
-        )
-    )
-    _pending_session_writes[sid] = user_save_task
+    def start_user_write() -> asyncio.Task[Any]:
+        task = _track_task(asyncio.create_task(asyncio.to_thread(
+            save_message, sid, rid, "user", user_message,
+        )))
+        _pending_session_writes[sid] = task
+        return task
+
+    local_reply = None
+    local_draft = None
+    local_tool_result = None
+    local_tool_name = None
+    route = "model"
+    if CONFIRM_ONLY.fullmatch(" ".join(user_message.split())):
+        local_reply = "Tap Confirm Order on your screen when you’re ready to send your cart to the kitchen."
+        route = "confirm_guidance"
+    else:
+        intent = find_cart_intent(user_message)
+        if intent is not None:
+            action, args = intent
+            try:
+                menu = await asyncio.to_thread(load_menu, rid)
+                name = exact_catalog_match(args["name"], menu)
+            except Exception:
+                logger.warning("Could not load menu for direct cart routing", exc_info=True)
+                name = None
+            if name is not None:
+                args["name"] = name
+                local_tool_result, _, local_draft = await execute_tool_call(action, args, session_ctx, draft_id)
+                local_tool_name = action
+                local_reply = _describe_cart(local_draft) if local_draft is not None else local_tool_result["message"]
+                route = "exact_cart"
+
+    if local_reply is not None:
+        started_write = start_user_write()
+        if local_draft is not None:
+            yield _format_sse("draft", {"draft": local_draft})
+        yield _format_sse("token", {"token": local_reply})
+        elapsed = round((time.monotonic() - t_start) * 1000, 1)
+        timing = {"route": route, "nim_rounds": 0, "total_ms": elapsed, "ttft_ms": elapsed}
+        timing_logger.info(json.dumps({"session_id": str(sid), "restaurant_id": str(rid), **timing}))
+        done = {"message": local_reply, "timing": timing} if cfg.debug_timing else {"message": local_reply}
+        yield _format_sse("done", done)
+        with contextlib.suppress(Exception):
+            await started_write
+            if local_tool_result is not None:
+                await asyncio.to_thread(
+                    save_message, sid, rid, "tool", json.dumps(local_tool_result, ensure_ascii=False),
+                    tool_name=local_tool_name,
+                )
+            await asyncio.to_thread(save_message, sid, rid, "assistant", local_reply)
+        return
 
     # ── 2. Check NVIDIA API key ──────────────────────────────────────────────
     if not cfg.nvidia_api_key:
@@ -742,7 +798,7 @@ async def stream_orchestrator_chat(
             "message": "NVIDIA_API_KEY is not configured on the server.",
         })
         with contextlib.suppress(Exception):
-            await user_save_task
+            await start_user_write()
         return
 
     # Check circuit breaker before proceeding with setup or inference
@@ -757,7 +813,7 @@ async def stream_orchestrator_chat(
             ),
         })
         with contextlib.suppress(Exception):
-            await user_save_task
+            await start_user_write()
         return
 
     # ── 3. Concurrent setup: profile + menu + history ────────────────────────
@@ -775,26 +831,34 @@ async def stream_orchestrator_chat(
         except Exception:
             return []
 
-    async def _load_categories() -> list[str]:
+    async def _load_draft_context() -> dict[str, Any] | None:
+        if draft_id is None:
+            return None
         try:
-            return await asyncio.to_thread(load_menu_categories, rid)
+            draft = await asyncio.to_thread(find_open_draft, sid, rid, draft_id)
+            return format_draft(draft) if draft is not None else None
         except Exception:
-            return []
+            logger.warning("Could not load current cart context", exc_info=True)
+            return None
 
-    async def _load_history() -> list[Any]:
+    async def _load_history_and_start_write() -> tuple[list[Any], asyncio.Task[Any]]:
         try:
-            return await asyncio.to_thread(
-                load_messages, sid, rid, cfg.history_messages
+            past = await asyncio.to_thread(
+                load_messages, sid, rid, cfg.history_messages, roles=("user", "assistant"),
             )
         except Exception:
-            return []
+            logger.warning("Could not load recent conversation", exc_info=True)
+            past = []
+        return past, start_user_write()
 
-    cust_profile, menu_items, cats, past_msgs = await asyncio.gather(
+    cust_profile, menu_items, current_draft, history_and_write = await asyncio.gather(
         _load_profile(),
         _load_menu_items(),
-        _load_categories(),
-        _load_history(),
+        _load_draft_context(),
+        _load_history_and_start_write(),
     )
+    past_msgs, user_save_task = history_and_write
+    cats = sorted({item.category for item in menu_items if item.category})
 
     setup_ms = round((time.monotonic() - t_setup_start) * 1000, 1)
     timing["setup_ms"] = setup_ms
@@ -833,26 +897,22 @@ async def stream_orchestrator_chat(
         menu_categories=cats,
         table_number=table_number,
         menu_items=menu_items,
+        restaurant_id=rid,
     )
 
     # ── 5. Build message chain ────────────────────────────────────────────────
+    if current_draft is not None:
+        cart_json = json.dumps({
+            "items": [{key: item[key] for key in ("name", "qty", "price")} for item in current_draft["items"]],
+            "total": current_draft["total"],
+        }, ensure_ascii=False)
+        sys_prompt += (
+            "\nCURRENT CART DATA:\n"
+            f"{cart_json}\nUse this as a starting point. Tool results take precedence."
+        )
     messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
-    for m in past_msgs:
-        if m.role == "user":
-            messages.append({"role": "user", "content": m.content})
-        elif m.role == "assistant":
-            messages.append({"role": "assistant", "content": m.content})
-        elif m.role == "tool":
-            messages.append({
-                "role": "tool",
-                "tool_call_id": m.tool_call_id or "call_default",
-                "name": m.tool_name or "tool",
-                "content": m.content,
-            })
-
-    # Append user message if not already last
-    if not messages or messages[-1].get("content") != user_message:
-        messages.append({"role": "user", "content": user_message})
+    messages.extend({"role": msg.role, "content": msg.content} for msg in past_msgs)
+    messages.append({"role": "user", "content": user_message})
 
     # ── 5b. Emit 'cleared' SSE if history was wiped due to inactivity ────────
     # The UI should listen for this event and wipe the visible chat log so the
@@ -878,8 +938,10 @@ async def stream_orchestrator_chat(
     # ── 7. Tool-calling loop (max 5 iterations) ───────────────────────────────
     iteration = 0
     final_text_accumulated = ""
+    previous_ended_with_space = True
     nim_rounds = 0
     ttft_ms: float | None = None
+    tool_writes: list[asyncio.Task[Any]] = []
 
     nim_headers = {
         "Authorization": f"Bearer {cfg.nvidia_api_key}",
@@ -923,7 +985,7 @@ async def stream_orchestrator_chat(
                         if not first_byte_received:
                             first_byte_received = True
                             nim_first_byte_ms = round((time.monotonic() - t_nim_start) * 1000, 1)
-                            timing["nim_first_byte_ms"] = nim_first_byte_ms
+                            timing.setdefault("nim_first_byte_ms", nim_first_byte_ms)
 
                         if tool_calls is not None:
                             tool_calls_in_this_round = tool_calls
@@ -933,14 +995,9 @@ async def stream_orchestrator_chat(
                             if ttft_ms is None:
                                 ttft_ms = round((time.monotonic() - t_start) * 1000, 1)
                                 timing["ttft_ms"] = ttft_ms
-                            if (
-                                not text_in_this_round
-                                and final_text_accumulated
-                                and not final_text_accumulated[-1].isspace()
-                                and not text_delta[0].isspace()
-                            ):
+                            if not text_in_this_round and not previous_ended_with_space and not text_delta[0].isspace():
                                 yield _format_sse("token", {"token": " "})
-                                final_text_accumulated += " "
+                            previous_ended_with_space = text_delta[-1].isspace()
                             yield _format_sse("token", {"token": text_delta})
                             text_in_this_round += text_delta
 
@@ -1033,110 +1090,6 @@ async def stream_orchestrator_chat(
                     return
 
 
-            # Case A: tool calls requested this round
-            if tool_calls_in_this_round:
-                messages.append({
-                    "role": "assistant",
-                    "content": text_in_this_round or None,
-                    "tool_calls": [
-                        {
-                            "id": tc["id"],
-                            "type": "function",
-                            "function": {
-                                "name": tc["function"]["name"],
-                                "arguments": json.dumps(
-                                    tc["function"]["arguments"]
-                                    if isinstance(tc["function"]["arguments"], (dict, list))
-                                    else {}
-                                ),
-                            },
-                        }
-                        for tc in tool_calls_in_this_round
-                    ],
-                })
-
-                # Phase 2: Run independent tool calls concurrently
-                # Draft-mutating tools are serialized via per-session lock inside execute_tool_call
-                async def _exec_one(
-                    tc: dict[str, Any], cur_iteration: int = iteration
-                ) -> tuple[dict[str, Any], str, bool, dict[str, Any] | None]:
-                    tc_id = tc.get("id", f"call_{cur_iteration}")
-                    fn = tc.get("function", {})
-                    fn_name = fn.get("name", "")
-                    raw_args = fn.get("arguments", "{}")
-                    if isinstance(raw_args, str):
-                        try:
-                            tc_args = json.loads(raw_args)
-                        except Exception:
-                            tc_args = {}
-                    else:
-                        tc_args = raw_args if isinstance(raw_args, dict) else {}
-
-                    t_tool = time.monotonic()
-                    logger.info("Executing tool %s with args: %s", fn_name, tc_args)
-                    tool_result, is_draft_mut, updated_draft = await execute_tool_call(
-                        name=fn_name,
-                        args=tc_args,
-                        session=session_ctx,
-                    )
-                    dur_ms = round((time.monotonic() - t_tool) * 1000, 1)
-                    tool_timings.append({"tool": fn_name, "duration_ms": dur_ms})
-                    return tool_result, tc_id, is_draft_mut, updated_draft
-
-                tc_results = await asyncio.gather(
-                    *[_exec_one(tc) for tc in tool_calls_in_this_round]
-                )
-
-                for tool_result, tc_id, is_draft_mut, updated_draft in tc_results:
-                    # Emit draft SSE immediately (before next NIM round)
-                    if is_draft_mut and updated_draft:
-                        yield _format_sse("draft", {"draft": updated_draft})
-
-                    result_json = json.dumps(tool_result, default=str)
-
-                    try:
-                        fn_name = next(
-                            tc["function"]["name"]
-                            for tc in tool_calls_in_this_round
-                            if tc["id"] == tc_id
-                        )
-                    except StopIteration:
-                        fn_name = "tool"
-
-                    # Persist tool message
-                    try:
-                        await asyncio.to_thread(
-                            save_message,
-                            session_id=sid,
-                            restaurant_id=rid,
-                            role="tool",
-                            content=result_json,
-                            tool_name=fn_name,
-                            tool_call_id=tc_id,
-                        )
-                    except Exception as exc:
-                        logger.warning("Failed to save tool message: %s", exc)
-
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tc_id,
-                        "name": fn_name,
-                        "content": result_json,
-                    })
-
-                # Accumulate any text streamed alongside tool calls
-                if text_in_this_round:
-                    final_text_accumulated += text_in_this_round
-
-                continue  # next iteration with tool results
-
-            # Case B: pure text response (no tool calls)
-            final_text_accumulated += text_in_this_round
-            if ttft_ms is None and text_in_this_round:
-                ttft_ms = round((time.monotonic() - t_nim_start) * 1000, 1)
-                timing["ttft_ms"] = ttft_ms
-            break
-
         else:
             # ── Non-streaming fallback (NIM_STREAM=false) ─────────────────
             resp_data: dict[str, Any] | None = None
@@ -1176,82 +1129,91 @@ async def stream_orchestrator_chat(
 
             choice = resp_data["choices"][0]
             msg_obj = choice.get("message", {})
-            tool_calls = msg_obj.get("tool_calls")
-            content = msg_obj.get("content") or ""
+            tool_calls_in_this_round = msg_obj.get("tool_calls") or []
+            text_in_this_round = msg_obj.get("content") or ""
+            if not tool_calls_in_this_round and text_in_this_round:
+                yield _format_sse("token", {"token": text_in_this_round})
 
-            if tool_calls:
-                messages.append({
-                    "role": "assistant",
-                    "content": content,
-                    "tool_calls": tool_calls,
-                })
-
-                for tc in tool_calls:
-                    tc_id = tc.get("id", f"call_{iteration}")
-                    fn = tc.get("function", {})
-                    fn_name = fn.get("name", "")
-                    raw_args = fn.get("arguments", "{}")
-                    try:
-                        tc_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                    except Exception:
-                        tc_args = {}
-
-                    logger.info("Executing tool %s with args: %s", fn_name, tc_args)
-                    t_tool = time.monotonic()
-                    tool_result, is_draft_mut, updated_draft = await execute_tool_call(
-                        name=fn_name,
-                        args=tc_args,
-                        session=session_ctx,
-                    )
-                    tool_timings.append({"tool": fn_name, "duration_ms": round((time.monotonic() - t_tool) * 1000, 1)})
-
-                    result_json = json.dumps(tool_result, default=str)
-
-                    if is_draft_mut and updated_draft:
-                        yield _format_sse("draft", {"draft": updated_draft})
-
-                    try:
-                        await asyncio.to_thread(
-                            save_message,
-                            session_id=sid,
-                            restaurant_id=rid,
-                            role="tool",
-                            content=result_json,
-                            tool_name=fn_name,
-                            tool_call_id=tc_id,
-                        )
-                    except Exception as exc:
-                        logger.warning("Failed to save tool message: %s", exc)
-
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tc_id,
-                        "name": fn_name,
-                        "content": result_json,
-                    })
-                continue
-
-            # Final text
-            final_text_accumulated = content
-            # Stream word-by-word for non-streaming path (preserve original behaviour)
-            words = final_text_accumulated.split(" ")
-            for idx, word in enumerate(words):
-                token_piece = word + (" " if idx < len(words) - 1 else "")
-                yield _format_sse("token", {"token": token_piece})
-                await asyncio.sleep(0.01)
+        if not tool_calls_in_this_round:
+            final_text_accumulated = text_in_this_round.strip()
             break
 
-    # ── 8. Fallback message if loop exhausted ─────────────────────────────────
-    if not final_text_accumulated:
-        final_text_accumulated = (
-            "I've updated your table's items. Please check your order panel and press "
-            "the Confirm button whenever you're ready! *smiles warmly*"
-        )
-        words = final_text_accumulated.split(" ")
-        for idx, word in enumerate(words):
-            token_piece = word + (" " if idx < len(words) - 1 else "")
-            yield _format_sse("token", {"token": token_piece})
-            await asyncio.sleep(0.01)
+        for index, call in enumerate(tool_calls_in_this_round):
+            call["id"] = call.get("id") or f"call_{iteration}_{index}"
+            call["type"] = "function"
+            function = call["function"]
+            if not isinstance(function.get("arguments"), str):
+                function["arguments"] = json.dumps(function.get("arguments", {}))
+        messages.append({
+            "role": "assistant",
+            "content": text_in_this_round or None,
+            "tool_calls": tool_calls_in_this_round,
+        })
+
+        async def run_tool(tc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], bool, dict[str, Any] | None]:
+            fn = tc.get("function", {})
+            name = fn.get("name", "")
+            raw = fn.get("arguments", {})
+            try:
+                args = json.loads(raw) if isinstance(raw, str) else raw
+            except (TypeError, ValueError):
+                args = None
+            started = time.monotonic()
+            if isinstance(args, dict):
+                result, mutated, draft = await execute_tool_call(name, args, session_ctx, draft_id)
+            else:
+                result = {"ok": False, "error": "invalid_arguments", "message": "I couldn’t read that request."}
+                mutated, draft = name in DRAFT_MUTATING_TOOLS, None
+            tool_timings.append({"tool": name, "duration_ms": round((time.monotonic() - started) * 1000, 1)})
+            return tc, result, mutated, draft
+
+        if any(tc.get("function", {}).get("name") in DRAFT_MUTATING_TOOLS for tc in tool_calls_in_this_round):
+            # A lookup in the same batch observes earlier edits, in the order requested.
+            results = [await run_tool(tc) for tc in tool_calls_in_this_round]
+        else:
+            results = await asyncio.gather(*(run_tool(tc) for tc in tool_calls_in_this_round))
+
+        entries = []
+        latest_draft = None
+        for tc, result, _mutated, draft in results:
+            tc_id = tc["id"]
+            name = tc.get("function", {}).get("name", "")
+            result_json = json.dumps(result, ensure_ascii=False, default=str)
+            entry = {"role": "tool", "content": result_json, "tool_call_id": tc_id}
+            messages.append(entry)
+            entries.append({**entry, "tool_name": name})
+            if draft is not None:
+                latest_draft = draft
+
+        if entries:
+            async def persist_tools(batch: list[dict[str, Any]]) -> None:
+                await asyncio.shield(user_save_task)
+                await asyncio.to_thread(save_messages, sid, rid, batch)
+
+            tool_writes.append(_track_task(asyncio.create_task(persist_tools(entries))))
+
+        if latest_draft is not None:
+            timing.setdefault("first_draft_ms", round((time.monotonic() - t_start) * 1000, 1))
+            yield _format_sse("draft", {"draft": latest_draft})
+
+        if all(mutated for _, _, mutated, _ in results):
+            messages_to_diner = [
+                result["message"] for _, result, _, _ in results
+                if not result.get("ok") and result.get("message")
+            ]
+            has_uncertain_result = any(
+                result.get("error") in {"internal_error", "tool_timeout"} for _, result, _, _ in results
+            )
+            if latest_draft is not None and not has_uncertain_result:
+                messages_to_diner.append(_describe_cart(latest_draft))
+            final_text_accumulated = " ".join(dict.fromkeys(messages_to_diner))
+            if final_text_accumulated:
+                yield _format_sse("token", {"token": final_text_accumulated})
+            break
+
+    if not final_text_accumulated.strip():
+        final_text_accumulated = "I couldn’t verify that request. Please check your cart or try asking again."
+        yield _format_sse("token", {"token": final_text_accumulated})
 
     # ── 9. Collect timing and emit done event ────────────────────────────────
     total_ms = round((time.monotonic() - t_start) * 1000, 1)
@@ -1289,6 +1251,8 @@ async def stream_orchestrator_chat(
     # _pending_session_writes guarantees rapid follow-up requests won't miss it.
     with contextlib.suppress(Exception):
         await user_save_task
+    if tool_writes:
+        await asyncio.gather(*tool_writes, return_exceptions=True)
 
     assistant_save_task = _track_task(
         asyncio.create_task(
@@ -1304,6 +1268,16 @@ async def stream_orchestrator_chat(
     _pending_session_writes[sid] = assistant_save_task
     await assistant_save_task
 
+
+
+def _describe_cart(draft: dict[str, Any]) -> str:
+    items = draft["items"]
+    if not items:
+        return "Your cart is empty."
+    description = ", ".join(f"{item['qty']} × {item['name']}" for item in items[:3])
+    if len(items) > 3:
+        description += f" and {len(items) - 3} more"
+    return f"Your cart has {description}. Total ₹{draft['total']:.2f}. Tap Confirm Order when you’re ready."
 
 
 def _format_sse(event: str, data: dict[str, Any]) -> str:

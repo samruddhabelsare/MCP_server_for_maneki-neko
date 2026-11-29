@@ -8,7 +8,7 @@ services:
     runtime: docker          # uses Dockerfile in repo root
     dockerfilePath: ./Dockerfile
     region: singapore        # closest to ap-south-1 / ap-southeast Supabase
-    plan: starter            # always-on; avoids 30 s+ cold-start on free tier
+    plan: free
 
     # Render sets PORT automatically; uvicorn reads it in CMD
     healthCheckPath: /healthz
@@ -22,6 +22,8 @@ services:
         sync: false
       - key: ADMIN_API_KEY
         sync: false
+      - key: SESSION_TOKEN_SECRET
+        generateValue: true
       - key: INTERNAL_MCP_TOKEN
         sync: false
       - key: NVIDIA_API_KEY

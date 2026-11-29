@@ -80,6 +80,7 @@ class Draft(BaseModel):
     restaurant_id: UUID
     items: list[DraftItem] = Field(default_factory=list)
     status: str = "open"
+    revision: int = 0
     order_id: UUID | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None

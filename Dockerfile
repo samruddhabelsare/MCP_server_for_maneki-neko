@@ -13,7 +13,7 @@ COPY src/ src/
 
 # Create venv and install all deps (no dev extras)
 RUN uv venv /opt/venv && \
-    uv pip install --python /opt/venv/bin/python -e ".[dev]"
+    uv pip install --python /opt/venv/bin/python "."
 
 # ── Stage 2: runtime ──────────────────────────────────────────────────────────
 FROM python:3.11-slim AS runtime

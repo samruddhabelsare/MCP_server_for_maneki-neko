@@ -147,7 +147,7 @@ def get_menu_item(restaurant_id: UUID | str, name: str) -> MenuItem:
     raise ItemNotFoundError(name)
 
 
-def _invalidate_menu_cache(restaurant_id: UUID | str) -> None:
+def invalidate_menu_cache(restaurant_id: UUID | str) -> None:
     """Invalidate all menu/category cache entries for a restaurant."""
     rid = str(restaurant_id)
     menu_cache.invalidate(f"menu:{rid}")
@@ -174,7 +174,7 @@ def set_item_availability(
     )
     rows = cast(list[dict[str, Any]], res.data) if res.data else []
     raw = rows[0] if rows else {**item.model_dump(), "is_available": is_available}
-    _invalidate_menu_cache(restaurant_id)
+    invalidate_menu_cache(restaurant_id)
     return _parse_menu_item(raw)
 
 
@@ -195,7 +195,7 @@ def update_item_price(
     )
     rows = cast(list[dict[str, Any]], res.data) if res.data else []
     raw = rows[0] if rows else {**item.model_dump(), "price": price}
-    _invalidate_menu_cache(restaurant_id)
+    invalidate_menu_cache(restaurant_id)
     return _parse_menu_item(raw)
 
 
@@ -216,7 +216,7 @@ def set_item_availability_by_id(
     if not rows:
         raise ItemNotFoundError(str(item_id))
     result = _parse_menu_item(rows[0])
-    _invalidate_menu_cache(result.restaurant_id)
+    invalidate_menu_cache(result.restaurant_id)
     return result
 
 
@@ -239,7 +239,7 @@ def update_item_price_by_id(
     if not rows:
         raise ItemNotFoundError(str(item_id))
     result = _parse_menu_item(rows[0])
-    _invalidate_menu_cache(result.restaurant_id)
+    invalidate_menu_cache(result.restaurant_id)
     return result
 
 

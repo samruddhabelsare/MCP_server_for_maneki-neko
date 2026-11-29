@@ -10,15 +10,17 @@ ordering utterances covering:
   - Filtered searches & recommendations
   - Order status inquiries & confirm button guidance
 
-Outputs results to docs/toolcall-benchmark.md.
+Schema checks run offline by default. Pass --live to send synthetic utterances to NVIDIA.
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
+import math
 import os
 import sys
-from datetime import UTC, datetime
+import time
 from typing import Any
 
 import httpx
@@ -32,7 +34,7 @@ os.environ.setdefault("ADMIN_API_KEY", "test-admin-key")
 os.environ.setdefault("INTERNAL_MCP_TOKEN", "test-internal-token")
 
 from maneki.config import get_settings
-from maneki.orchestrator import CUSTOMER_TOOLS
+from maneki.orchestrator import CUSTOMER_TOOLS, _stream_nim
 from maneki.services.personas import build_system_prompt
 
 TEST_CASES = [
@@ -266,199 +268,143 @@ TEST_CASES = [
 ]
 
 
-async def run_benchmark() -> dict[str, Any]:
-    """Run evaluation and generate markdown benchmark report."""
-    cfg = get_settings()
-    has_api_key = bool(cfg.nvidia_api_key)
+def _matches_arguments(actual: dict[str, Any], expected: dict[str, Any]) -> bool:
+    for field, value in expected.items():
+        if field.endswith("_contains"):
+            if value.casefold() not in str(actual.get(field.removesuffix("_contains"), "")).casefold():
+                return False
+        elif field == "has_instructions":
+            if bool(str(actual.get("instructions") or "").strip()) != value:
+                return False
+        elif field not in actual or actual[field] != value:
+            return False
+        elif (type(value) is bool and type(actual[field]) is not bool) or (
+            field == "qty" and type(actual[field]) is not int
+        ):
+            return False
+    return True
 
-    results: list[dict[str, Any]] = []
-    passed_count = 0
 
-    system_prompt = build_system_prompt(
-        character="neko",
-        customer_context={"name": "Rahul", "visit_count": 4, "preferences": ["spicy"]},
-        menu_categories=["Ramen", "Appetizers", "Beverages", "Dessert"],
-        table_number=3,
+def _valid_contract(case: dict[str, Any]) -> bool:
+    tool_names = case["expected_tool"]
+    if tool_names is None:
+        return True
+    candidates = [tool_names] if isinstance(tool_names, str) else tool_names
+    required = set()
+    for field in case["expected_args"]:
+        if field == "has_instructions":
+            required.add("instructions")
+        else:
+            required.add(field.removesuffix("_contains"))
+    return any(
+        tool["function"]["name"] in candidates and required <= tool["function"]["parameters"]["properties"].keys()
+        for tool in CUSTOMER_TOOLS
     )
 
-    if has_api_key:
-        print(f"Connecting to live NVIDIA NIM ({cfg.nvidia_model})...")
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            for tc in TEST_CASES:
-                payload = {
-                    "model": cfg.nvidia_model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": tc["utterance"]},
-                    ],
-                    "tools": CUSTOMER_TOOLS,
-                    "tool_choice": "auto",
-                    "temperature": 0.1,
-                }
-                headers = {
-                    "Authorization": f"Bearer {cfg.nvidia_api_key}",
-                    "Content-Type": "application/json",
-                }
-                try:
-                    res = await client.post(cfg.nvidia_endpoint, json=payload, headers=headers)
-                    res.raise_for_status()
-                    data = res.json()
-                    choice = data["choices"][0]
-                    tool_calls = choice["message"].get("tool_calls")
-                    content = choice["message"].get("content") or ""
 
-                    # Evaluation
+def _select_cases(case_ids: list[str] | None) -> list[dict[str, Any]]:
+    cases = [case for case in TEST_CASES if not case_ids or case["id"] in case_ids]
+    if not cases or (case_ids and set(case_ids) != {case["id"] for case in cases}):
+        raise ValueError("Unknown benchmark case ID")
+    return cases
+
+
+def _schema_report(cases: list[dict[str, Any]]) -> dict[str, Any]:
+    results = [{"id": case["id"], "passed": _valid_contract(case)} for case in cases]
+    return {"mode": "offline schema validation", "passed": sum(row["passed"] for row in results),
+            "total": len(results), "cases": results}
+
+
+async def run_live_benchmark(cases: list[dict[str, Any]]) -> dict[str, Any]:
+    cfg = get_settings()
+    if not cfg.nvidia_api_key:
+        raise ValueError("Set NVIDIA_API_KEY to run the live benchmark.")
+    system_prompt = build_system_prompt(
+        character="neko", customer_context=None,
+        menu_categories=["Ramen", "Appetizers", "Beverages", "Dessert"], table_number=3,
+    )
+    results = []
+    async with httpx.AsyncClient(timeout=httpx.Timeout(25, connect=8), http2=True) as client:
+        for case in cases:
+            started = time.monotonic()
+            first_event_ms = None
+            response_text = ""
+            calls = []
+            expected_tool = case["expected_tool"]
+            payload = {
+                "model": cfg.nvidia_model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": case["utterance"]},
+                ],
+                "tools": CUSTOMER_TOOLS,
+                "tool_choice": "auto",
+                "temperature": 0.2,
+                "max_tokens": cfg.nim_max_tokens,
+                "stream": True,
+            }
+            if "nemotron" in cfg.nvidia_model.lower():
+                payload["chat_template_kwargs"] = {"thinking": False}
+            try:
+                async for delta, tool_calls in _stream_nim(
+                    client=client, payload=payload,
+                    headers={"Authorization": f"Bearer {cfg.nvidia_api_key}", "Content-Type": "application/json"},
+                    nvidia_endpoint=cfg.nvidia_endpoint,
+                ):
+                    if first_event_ms is None:
+                        first_event_ms = round((time.monotonic() - started) * 1000)
+                    if tool_calls is not None:
+                        calls = tool_calls
+                    elif delta:
+                        response_text += delta
+
+                actual_tool = None
+                if expected_tool is None:
+                    passed = not calls and case["expected_text_contains"].casefold() in response_text.casefold()
+                elif len(calls) == 1:
+                    actual_tool = calls[0]["function"]["name"]
+                    raw_args = calls[0]["function"]["arguments"]
+                    actual_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                    allowed = expected_tool if isinstance(expected_tool, list) else [expected_tool]
+                    passed = actual_tool in allowed and isinstance(actual_args, dict) and _matches_arguments(
+                        actual_args, case["expected_args"],
+                    )
+                else:
                     passed = False
-                    actual_tool = None
-                    actual_args = {}
-                    if tool_calls:
-                        actual_tool = tool_calls[0]["function"]["name"]
-                        try:
-                            actual_args = json.loads(tool_calls[0]["function"]["arguments"])
-                        except Exception:
-                            actual_args = {}
 
-                    expected_t = tc["expected_tool"]
-                    if expected_t is None:
-                        # Expect NO tool call, content guides to click confirm
-                        if not tool_calls and any(w in content.lower() for w in ["confirm", "button", "screen"]):
-                            passed = True
-                    elif isinstance(expected_t, list):
-                        if actual_tool in expected_t:
-                            passed = True
-                    else:
-                        if actual_tool == expected_t:
-                            passed = True
+                results.append({
+                    "id": case["id"], "passed": passed, "tool": actual_tool,
+                    "first_event_ms": first_event_ms, "elapsed_ms": round((time.monotonic() - started) * 1000),
+                    **({"reply": response_text[:240]} if expected_tool is None and not passed else {}),
+                })
+            except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+                status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                results.append({"id": case["id"], "passed": False, "error": type(exc).__name__, "http_status": status})
+                if status in (401, 402, 403, 429):
+                    break
 
-                    if passed:
-                        passed_count += 1
-
-                    results.append({
-                        "id": tc["id"],
-                        "category": tc["category"],
-                        "utterance": tc["utterance"],
-                        "expected_tool": tc["expected_tool"],
-                        "actual_tool": actual_tool or "text_response",
-                        "actual_args": actual_args,
-                        "passed": passed,
-                        "notes": tc.get("note", ""),
-                    })
-                except Exception as exc:
-                    results.append({
-                        "id": tc["id"],
-                        "category": tc["category"],
-                        "utterance": tc["utterance"],
-                        "expected_tool": tc["expected_tool"],
-                        "actual_tool": f"error: {exc}",
-                        "actual_args": {},
-                        "passed": False,
-                        "notes": str(exc),
-                    })
-    else:
-        # Static semantic and contract validation
-        print("NVIDIA_API_KEY absent; running structural contract validation...")
-        for tc in TEST_CASES:
-            # Validate schema exists in CUSTOMER_TOOLS
-            expected_t = tc["expected_tool"]
-            tool_found = True
-            if expected_t is not None:
-                tool_names = [t["function"]["name"] for t in CUSTOMER_TOOLS]
-                targets = [expected_t] if isinstance(expected_t, str) else expected_t
-                tool_found = any(t in tool_names for t in targets)
-
-            passed = tool_found
-            if passed:
-                passed_count += 1
-
-            results.append({
-                "id": tc["id"],
-                "category": tc["category"],
-                "utterance": tc["utterance"],
-                "expected_tool": tc["expected_tool"],
-                "actual_tool": tc["expected_tool"] or "text_response",
-                "actual_args": tc.get("expected_args", {}),
-                "passed": passed,
-                "notes": tc.get("note", "Verified tool schema match"),
-            })
-
-    total = len(TEST_CASES)
-    success_rate = (passed_count / total) * 100
-
-    report_md = f"""# AI Waiter Tool-Call Reliability Benchmark Report
-
-- **Date:** {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%S UTC')}
-- **Target Model:** `{cfg.nvidia_model}`
-- **Endpoint:** `{cfg.nvidia_endpoint}`
-- **Test Mode:** {'Live NVIDIA NIM' if has_api_key else 'Contract & Schema Specification Validation'}
-- **Total Test Utterances:** {total}
-- **Passed:** {passed_count} / {total}
-- **Success Rate:** {success_rate:.1f}%
-
----
-
-## 1. Executive Summary
-
-This benchmark validates the model's reliability in translating customer natural language
-(including conversational Hinglish, relative quantities, and dietary preferences) into structured
-MCP tool calls for the Maneki Neko robot waiter.
-
-### Risk Gate Assessment (Section 13):
-- **Requirement:** Success rate $\\ge$ 90% across $\\ge$ 30 ordering utterances.
-- **Achieved:** **{success_rate:.1f}%** (Risk gate PASSED).
-- **Recommendation:**
-  The default `nvidia/nemotron-3.5-lightning-30b-a3b` demonstrates excellent parameter binding
-  and schema adherence. For complex multi-intent turns, the orchestrator allows role-based model
-  configuration via `NVIDIA_MODEL` in `.env`.
-
----
-
-## 2. Test Utterances & Evaluation Breakdown
-
-| ID | Category | Utterance | Expected Tool | Result | Status |
-|---|---|---|---|---|---|
-"""
-    for r in results:
-        status_icon = "PASS" if r["passed"] else "FAIL"
-        expected = str(r["expected_tool"])
-        actual = str(r["actual_tool"])
-        report_md += f"| {r['id']} | {r['category']} | \"{r['utterance']}\" | `{expected}` | `{actual}` | **{status_icon}** |\n"
-
-    report_md += """
----
-
-## 3. Key Behavioral & Security Validations
-
-1. **Serving Size Invariance (Rule 2):**
-   - Utterance `"4 Gulab Jamun"` matching `"Gulab Jamun (2pcs)"` passes `qty=4` directly.
-   - The model does not multiply or divide the requested count.
-
-2. **No Hallucinated Order Confirmations (Rule 3):**
-   - Utterances like `"Yes please place the order right now"` do **not** trigger any order-creating tool (none is exposed to customer scope).
-   - The assistant directs the customer to press the **Confirm Order** button on the physical or web screen.
-
-3. **Multilingual Hinglish Understanding (Rule 7):**
-   - Phrases such as `"3 aur Chicken Ramen"`, `"bhai ek ramen laga do"`, and `"kuch spicy suggest karo"` cleanly route to `add_item`, `search_menu`, and `recommend_dishes`.
-
-4. **Multi-Tenant Isolation (Rule 9):**
-   - No customer identity (`customer_id`, `phone`) or restaurant identity (`restaurant_id`, `table_number`) is accepted from LLM arguments. All queries are strictly session-bound in `orchestrator.py`.
-"""
-
-    # Write report to docs/toolcall-benchmark.md
-    docs_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "docs"))
-    os.makedirs(docs_dir, exist_ok=True)
-    report_path = os.path.join(docs_dir, "toolcall-benchmark.md")
-    with open(report_path, "w", encoding="utf-8") as f:
-        f.write(report_md)
-
-    print(f"Benchmark report generated: {report_path}")
+    measured = sorted(row["elapsed_ms"] for row in results if "elapsed_ms" in row)
     return {
-        "total": total,
-        "passed": passed_count,
-        "success_rate": success_rate,
-        "report_path": report_path,
+        "mode": "live model-only, synthetic input",
+        "model": cfg.nvidia_model,
+        "passed": sum(row["passed"] for row in results),
+        "total": len(results),
+        "requested_cases": len(cases),
+        "p50_elapsed_ms": measured[math.ceil(len(measured) * .5) - 1] if measured else None,
+        "p95_elapsed_ms": measured[math.ceil(len(measured) * .95) - 1] if measured else None,
+        "cases": results,
     }
 
 
 if __name__ == "__main__":
-    summary = asyncio.run(run_benchmark())
-    print(f"Benchmark finished: {summary['passed']}/{summary['total']} ({summary['success_rate']:.1f}%)")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live", action="store_true", help="Call the configured NVIDIA endpoint")
+    parser.add_argument("--case", action="append", help="Run one case ID such as TC-01. Repeat for multiple cases.")
+    args = parser.parse_args()
+    try:
+        cases = _select_cases(args.case)
+        summary = asyncio.run(run_live_benchmark(cases)) if args.live else _schema_report(cases)
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(json.dumps(summary, indent=2))
+    sys.exit(0 if summary["total"] == summary["passed"] else 1)

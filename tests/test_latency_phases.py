@@ -121,6 +121,20 @@ def test_prompt_menu_snapshot() -> None:
     assert "300" in prompt
 
 
+def test_menu_snapshot_isolation_and_price_precision() -> None:
+    first = MenuItem(id=uuid4(), restaurant_id=uuid4(), name="First Tea", category="Tea", price=150.50)
+    second = MenuItem(id=uuid4(), restaurant_id=uuid4(), name="Second Tea", category="Tea", price=220)
+
+    def prompt(item: MenuItem) -> str:
+        return build_system_prompt("neko", None, ["Tea"], 1, [item], restaurant_id=item.restaurant_id)
+
+    assert "First Tea | 150.50" in prompt(first)
+    second_prompt = prompt(second)
+    assert "Second Tea | 220.00" in second_prompt
+    assert "First Tea" not in second_prompt
+    assert "First Tea | 155.25" in prompt(first.model_copy(update={"price": 155.25}))
+
+
 def test_ttl_cache_lru() -> None:
     cache: TTLCache[str] = TTLCache(ttl=10, maxsize=3)
     cache.set("a", "1")
@@ -256,8 +270,15 @@ def test_confirm_order_uses_live_prices(fake_db: Any) -> None:
         if row["id"] == item_id:
             row["price"] = 250.0
 
+    from maneki.errors import ManekiError
+    from maneki.services.drafts import get_current_draft
     from maneki.services.orders import confirm_order
-    order = confirm_order(sid)
+
+    with pytest.raises(ManekiError) as changed:
+        confirm_order(sid)
+    assert changed.value.code == "draft_changed"
+    reviewed = get_current_draft(sid, rid)
+    order = confirm_order(sid, reviewed.id, reviewed.revision)
     # 2 * 250 = 500 (live price used, not original 200)
     assert order.total_amount == 500.0
     assert order.items[0].price == 250.0
@@ -426,6 +447,12 @@ async def test_concurrent_draft_mutations(fake_db: Any) -> None:
     sid = str(uuid4())
     item_id = str(uuid4())
 
+    fake_db.seed("sessions", [{
+        "id": sid,
+        "restaurant_id": rid,
+        "table_number": 1,
+        "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+    }])
     fake_db.seed(
         "menu_items",
         [

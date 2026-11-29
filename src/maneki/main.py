@@ -8,17 +8,14 @@ Mounts:
 Fails fast at startup if required env vars are missing.
 
 Phase 1: Shared long-lived httpx.AsyncClient on app.state.
-Phase 3: Warm menu cache on startup for all restaurants.
-         Reconfigure cache TTLs from settings.
+Phase 3: Reconfigure cache TTLs. Load restaurant menus on demand.
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 import sys
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from typing import Any, cast
 
 import httpx
 from fastapi import FastAPI, Request
@@ -30,12 +27,11 @@ from slowapi.errors import RateLimitExceeded
 from maneki.admin_api import router as admin_router
 from maneki.api import router as rest_router
 from maneki.config import get_settings
-from maneki.db import get_db
 from maneki.errors import ManekiError
 from maneki.mcp_admin import mcp_admin
 from maneki.mcp_customer import mcp_customer
 from maneki.rate_limit import limiter
-from maneki.services.menu import load_menu
+from maneki.staff_api import router as staff_router
 
 # ── Fail fast: validate config before anything else ─────────────────────────
 try:
@@ -99,28 +95,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.http_client = http_client
     logger.info('"Shared httpx client created (http2=%s)"', http2_enabled)
 
-    # Phase 3: Warm menu cache on startup for all active restaurants
-    try:
-        def _warm_caches() -> None:
-            try:
-                db = get_db()
-                res = db.table("restaurants").select("id").execute()
-                rows = cast(list[dict[str, Any]], res.data) if res.data else []
-                for r in rows:
-                    if isinstance(r, dict) and r.get("id"):
-                        rid = str(r["id"])
-                        try:
-                            load_menu(rid, include_unavailable=False)
-                            logger.info('"Menu cache warmed for restaurant %s"', rid)
-                        except Exception as exc:
-                            logger.warning('"Failed to warm menu cache for %s: %s"', rid, exc)
-            except Exception as exc:
-                logger.warning('"Menu cache warm-up failed: %s"', exc)
-
-        await asyncio.to_thread(_warm_caches)
-    except Exception as exc:
-        logger.warning('"Menu cache warm-up error: %s"', exc)
-
     async with mcp_customer.session_manager.run(), mcp_admin.session_manager.run():
         yield
 
@@ -171,6 +145,7 @@ async def unhandled_error_handler(request: Request, exc: Exception) -> JSONRespo
 # ── REST routes ───────────────────────────────────────────────────────────────
 app.include_router(rest_router)
 app.include_router(admin_router)
+app.include_router(staff_router)
 
 # ── MCP sub-apps ─────────────────────────────────────────────────────────────
 # Streamable HTTP transport — Inspector connects to these endpoints.

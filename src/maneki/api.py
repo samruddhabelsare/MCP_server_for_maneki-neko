@@ -19,24 +19,32 @@ POST /orders/{id}/mark-billed additionally requires ``X-Admin-Key``.
 """
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from postgrest.exceptions import APIError
 from pydantic import BaseModel, Field
 
-from maneki.admin_api import verify_admin
+try:
+    from supabase_auth.errors import AuthApiError
+except ImportError:  # Older supported Supabase clients use this package name.
+    from gotrue.errors import AuthApiError
+
+from maneki.admin_api import AdminCredential
 from maneki.config import get_settings
 from maneki.db import get_db
-from maneki.errors import UnauthorizedError, ValidationError
+from maneki.errors import ForbiddenError, ManekiError, SessionExpiredError, UnauthorizedError
 from maneki.models import Session, ok
 from maneki.orchestrator import stream_orchestrator_chat
 from maneki.rate_limit import get_chat_rate_limit_key, limiter
 from maneki.services.conversations import load_messages
-from maneki.services.customers import upsert_customer
+from maneki.services.customers import invalidate_customer_profile, normalize_phone
 from maneki.services.drafts import (
+    clear_draft,
     format_draft,
     get_current_draft,
     remove_item,
@@ -45,12 +53,21 @@ from maneki.services.drafts import (
 from maneki.services.feedback import submit_feedback
 from maneki.services.orders import (
     confirm_order,
+    get_order,
     get_order_status,
     list_customer_history,
+    list_session_orders,
     mark_billed,
+    require_session_order,
 )
-from maneki.services.sessions import create_session, get_session
+from maneki.services.sessions import create_session, get_session, invalidate_session_cache
 from maneki.services.token import issue_token, verify_token
+from maneki.staff_api import (
+    PaymentMethod,
+    ServiceRequest,
+    request_table_service,
+    require_staff_scope,
+)
 
 router = APIRouter()
 
@@ -62,19 +79,31 @@ _start_time = time.time()
 class CreateSessionRequest(BaseModel):
     restaurant_id: UUID
     table_number: int = Field(ge=1)
-    phone: str | None = None
-    name: str | None = None
-    preferences: list[str] | None = None
-    character: str = "neko"
+    phone: str | None = Field(None, max_length=32)
+    name: str | None = Field(None, max_length=100)
+    preferences: list[str] | None = Field(None, max_length=20)
+    character: str = Field("neko", max_length=32)
     guest: bool = False
 
 
-class PatchDraftItemRequest(BaseModel):
+class DraftVersion(BaseModel):
+    draft_id: UUID
+    revision: int = Field(ge=0)
+
+
+class PatchDraftItemRequest(DraftVersion):
     qty: int = Field(ge=0)
+    instructions: str | None = Field(None, max_length=200)
 
 
 class MarkBilledRequest(BaseModel):
-    payment_method: str = "cash"
+    payment_method: PaymentMethod = "cash"
+
+
+class IdentifyRequest(BaseModel):
+    access_token: str = Field(min_length=1, max_length=8192)
+    name: str | None = Field(None, max_length=100)
+    preferences: list[str] | None = Field(None, max_length=20)
 
 
 class SubmitFeedbackRequest(BaseModel):
@@ -83,13 +112,14 @@ class SubmitFeedbackRequest(BaseModel):
 
 
 class ChatRequest(BaseModel):
+    draft_id: UUID | None = None
     message: str = Field(..., min_length=1, max_length=2000)
 
 
 # ── Health ────────────────────────────────────────────────────────────────────
 
 @router.get("/healthz", tags=["ops"])
-async def healthz() -> JSONResponse:
+def healthz() -> JSONResponse:
     """Liveness probe — returns 200 if the service is up.
 
     Also checks Supabase connectivity so Render health checks
@@ -102,8 +132,8 @@ async def healthz() -> JSONResponse:
         db = get_db()
         db.table("restaurants").select("id").limit(1).execute()
         db_ok = True
-    except Exception as exc:
-        db_error = str(exc)
+    except Exception:
+        db_error = "Database unavailable"
 
     payload = {
         "status": "ok" if db_ok else "degraded",
@@ -120,41 +150,32 @@ async def healthz() -> JSONResponse:
 # ── Sessions ──────────────────────────────────────────────────────────────────
 
 @router.post("/sessions", tags=["sessions"])
-async def create_session_endpoint(payload: CreateSessionRequest) -> dict[str, Any]:
-    """Start a dining session for a table.
-
-    Creates/updates customer profile if phone is provided.
-    Name is required for newly registered customers.
-    """
-    customer_id: UUID | None = None
-    customer_data: dict[str, Any] | None = None
-
+def create_session_endpoint(
+    payload: CreateSessionRequest, authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Start a dining session, optionally with a verified Supabase phone identity."""
+    table = (get_db().table("restaurant_tables").select("id")
+             .eq("restaurant_id", str(payload.restaurant_id)).eq("table_number", payload.table_number)
+             .eq("is_active", True).limit(1).execute())
+    if not table.data:
+        raise ManekiError("This table is unavailable. Choose an active table.", code="table_unavailable", status=404)
+    phone = None
     if not payload.guest and payload.phone:
-        customer = upsert_customer(
-            restaurant_id=payload.restaurant_id,
-            phone=payload.phone,
-            name=payload.name,
-            preferences=payload.preferences,
-        )
-        customer_id = customer.id
-        customer_data = customer.model_dump()
-    elif not payload.guest and not payload.phone and payload.name:
-        customer = upsert_customer(
-            restaurant_id=payload.restaurant_id,
-            phone=None,
-            name=payload.name,
-            preferences=payload.preferences,
-        )
-        customer_id = customer.id
-        customer_data = customer.model_dump()
+        if not authorization or not authorization.startswith("Bearer "):
+            raise UnauthorizedError("Verify your phone number to sign in.")
+        phone = _verified_phone(authorization[7:])
+        if normalize_phone(payload.phone) != normalize_phone(phone):
+            raise ForbiddenError("This phone number differs from the verified number.")
 
     session = create_session(
         restaurant_id=payload.restaurant_id,
         table_number=payload.table_number,
-        customer_id=customer_id,
         character=payload.character,
     )
 
+    customer_data = (
+        _identify_dining_session(session, phone, payload.name, payload.preferences) if phone else None
+    )
     # Issue a short-lived HMAC-signed token so clients never send the raw UUID.
     token = issue_token(
         session.id,
@@ -173,69 +194,101 @@ async def create_session_endpoint(payload: CreateSessionRequest) -> dict[str, An
     )
 
 
-@router.get("/sessions/{id}/draft", tags=["drafts"])
-async def get_session_draft_endpoint(
-    id: UUID,
-    authorization: str | None = Header(default=None),
+@router.post("/sessions/{id}/identify", tags=["sessions"])
+def identify_customer(
+    id: UUID, payload: IdentifyRequest, authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    """Retrieve the current order draft and total for the session's order panel."""
     session = _verify_session_access(id, authorization)
+    phone = _verified_phone(payload.access_token)
+    return ok(customer=_identify_dining_session(session, phone, payload.name, payload.preferences))
+
+
+def _identify_dining_session(
+    session: Session, phone: str, name: str | None, preferences: list[str] | None,
+) -> dict[str, Any]:
+    try:
+        result = get_db().rpc("identify_dining_session", {
+            "p_session_id": str(session.id), "p_phone": normalize_phone(phone),
+            "p_name": name.strip() or None if name else None, "p_preferences": preferences,
+        }).execute()
+    except APIError as exc:
+        if exc.message == "session_expired":
+            raise SessionExpiredError() from exc
+        if exc.message == "customer_already_linked":
+            raise ForbiddenError("A different customer is signed in for this visit.") from exc
+        raise
+    customer: dict[str, Any] = result.data[0]
+    invalidate_session_cache(session.id)
+    invalidate_customer_profile(customer["id"], session.restaurant_id)
+    return customer
+
+
+@router.get("/sessions/{id}/state", tags=["sessions"])
+def dining_state(id: UUID, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    session = _verify_session_access(id, authorization)
+    orders = list_session_orders(session.id)
+    requests = (get_db().table("staff_requests").select("id,kind,status,payment_method,created_at")
+                .eq("session_id", str(id)).order("created_at", desc=True).limit(20).execute().data)
     draft = get_current_draft(session.id, session.restaurant_id)
-    return ok(draft=format_draft(draft))
-
-
-@router.patch("/sessions/{id}/draft/items/{name}", tags=["drafts"])
-async def patch_draft_item_endpoint(
-    id: UUID,
-    name: str,
-    payload: PatchDraftItemRequest,
-    authorization: str | None = Header(default=None),
-) -> dict[str, Any]:
-    """Update item quantity from order panel UI (qty=0 removes)."""
-    session = _verify_session_access(id, authorization)
-    draft = set_quantity(
-        session_id=session.id,
-        restaurant_id=session.restaurant_id,
-        name=name,
-        qty=payload.qty,
+    return ok(
+        draft=format_draft(draft), orders=[order.model_dump() for order in orders],
+        outstanding_total=round(sum(order.total_amount for order in orders
+                                    if order.status not in ("billed", "cancelled")), 2),
+        requests=requests,
     )
-    return ok(draft=format_draft(draft))
 
 
-@router.delete("/sessions/{id}/draft/items/{name}", tags=["drafts"])
-async def delete_draft_item_endpoint(
-    id: UUID,
-    name: str,
-    authorization: str | None = Header(default=None),
+@router.post("/sessions/{id}/requests", tags=["sessions"])
+def create_service_request(
+    id: UUID, payload: ServiceRequest, authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    """Delete an item line from the draft via UI panel ✕ button."""
     session = _verify_session_access(id, authorization)
-    draft = remove_item(
-        session_id=session.id,
-        restaurant_id=session.restaurant_id,
-        name=name,
-    )
+    return ok(request=request_table_service(session.id, payload))
+
+
+@router.get("/sessions/{id}/draft", tags=["drafts"])
+def get_session_draft_endpoint(id: UUID, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    session = _verify_session_access(id, authorization)
+    return ok(draft=format_draft(get_current_draft(session.id, session.restaurant_id)))
+
+
+@router.patch("/sessions/{id}/draft/items/{name:path}", tags=["drafts"])
+def patch_draft_item_endpoint(
+    id: UUID, name: str, payload: PatchDraftItemRequest, authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    session = _verify_session_access(id, authorization)
+    draft = set_quantity(session.id, session.restaurant_id, name, payload.qty, payload.instructions,
+                         payload.draft_id, payload.revision)
     return ok(draft=format_draft(draft))
+
+
+@router.delete("/sessions/{id}/draft/items/{name:path}", tags=["drafts"])
+def delete_draft_item_endpoint(
+    id: UUID, name: str, draft_id: UUID, revision: int, authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    session = _verify_session_access(id, authorization)
+    return ok(draft=format_draft(remove_item(session.id, session.restaurant_id, name, draft_id, revision)))
+
+
+@router.post("/sessions/{id}/draft/clear", tags=["drafts"])
+def clear_session_draft_endpoint(
+    id: UUID, payload: DraftVersion, authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    session = _verify_session_access(id, authorization)
+    return ok(draft=format_draft(clear_draft(session.id, session.restaurant_id, payload.draft_id, payload.revision)))
 
 
 @router.post("/sessions/{id}/confirm", tags=["orders"])
-async def confirm_session_order_endpoint(
-    id: UUID,
-    authorization: str | None = Header(default=None),
+def confirm_session_order_endpoint(
+    id: UUID, payload: DraftVersion, authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    """The only endpoint that places an order.
-
-    Atomically converts open draft into an order via Postgres RPC.
-    Recomputes total from live database menu prices.
-    Idempotent: repeating call returns the placed order without duplicating.
-    """
     _verify_session_access(id, authorization)
-    order = confirm_order(session_id=id)
+    order = confirm_order(id, payload.draft_id, payload.revision)
     return ok(order=order.model_dump())
 
 
 @router.get("/sessions/{id}/history", tags=["customers"])
-async def get_session_history_endpoint(
+def get_session_history_endpoint(
     id: UUID,
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
@@ -253,7 +306,7 @@ async def get_session_history_endpoint(
 
 
 @router.get("/sessions/{id}/messages", tags=["conversations"])
-async def get_session_messages_endpoint(
+def get_session_messages_endpoint(
     id: UUID,
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
@@ -266,6 +319,7 @@ async def get_session_messages_endpoint(
         session_id=session.id,
         restaurant_id=session.restaurant_id,
         limit=50,
+        roles=("user", "assistant"),
     )
     return ok(messages=[m.model_dump() for m in messages])
 
@@ -284,7 +338,7 @@ async def session_chat_endpoint(
     Runs the server-side tool-calling loop (NVIDIA NIM) bound to the session.
     Emits token events, draft events on cart changes, and done event upon completion.
     """
-    session = _verify_session_access(id, authorization)
+    session = await asyncio.to_thread(_verify_session_access, id, authorization)
     generator = stream_orchestrator_chat(
         session_id=session.id,
         restaurant_id=session.restaurant_id,
@@ -292,6 +346,7 @@ async def session_chat_endpoint(
         customer_id=session.customer_id,
         character=session.character,
         user_message=payload.message,
+        **({"draft_id": payload.draft_id} if payload.draft_id else {}),
     )
     return StreamingResponse(
         generator,
@@ -307,28 +362,33 @@ async def session_chat_endpoint(
 # ── Orders ────────────────────────────────────────────────────────────────────
 
 @router.get("/orders/{id}/status", tags=["orders"])
-async def get_order_status_endpoint(id: UUID) -> dict[str, Any]:
-    """Get status of an order for frontend polling."""
+def get_order_status_endpoint(id: UUID, session_id: UUID, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    _verify_session_access(session_id, authorization)
+    require_session_order(session_id, id)
     status_data = get_order_status(id)
     return ok(**status_data)
 
 
-@router.post("/orders/{id}/mark-billed", tags=["orders"], dependencies=[Depends(verify_admin)])
-async def mark_billed_endpoint(id: UUID, payload: MarkBilledRequest) -> dict[str, Any]:
+@router.post("/orders/{id}/mark-billed", tags=["orders"])
+def mark_billed_endpoint(id: UUID, payload: MarkBilledRequest, staff: AdminCredential) -> dict[str, Any]:
     """Record payment method and mark order as billed.
 
     Requires ``X-Admin-Key`` header.
     """
+    if staff:
+        require_staff_scope(staff, get_order(id).restaurant_id, "admin")
     order = mark_billed(order_id=id, payment_method=payload.payment_method)
     return ok(order=order.model_dump())
 
 
 @router.post("/orders/{id}/feedback", tags=["orders"])
-async def submit_feedback_endpoint(id: UUID, payload: SubmitFeedbackRequest) -> dict[str, Any]:
+def submit_feedback_endpoint(
+    id: UUID, payload: SubmitFeedbackRequest, session_id: UUID, authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
     """Submit rating and comments for a placed order."""
-    if payload.rating < 1 or payload.rating > 5:
-        raise ValidationError("Rating must be between 1 and 5.")
 
+    _verify_session_access(session_id, authorization)
+    require_session_order(session_id, id)
     fb = submit_feedback(order_id=id, rating=payload.rating, comment=payload.comment)
     return ok(feedback=fb.model_dump())
 
@@ -357,3 +417,14 @@ def _verify_session_access(session_id: UUID, authorization: str | None) -> Sessi
         raise UnauthorizedError("Token session ID does not match the requested session")
 
     return get_session(session_id)
+
+
+def _verified_phone(access_token: str) -> str:
+    try:
+        response = get_db().auth.get_user(access_token)
+    except AuthApiError as exc:
+        raise UnauthorizedError("Verify your phone number to sign in.") from exc
+    user = response.user if response else None
+    if not user or not user.phone or not user.phone_confirmed_at:
+        raise UnauthorizedError("Verify your phone number to sign in.")
+    return user.phone if user.phone.startswith("+") else "+" + user.phone

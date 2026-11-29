@@ -12,7 +12,8 @@ Phase 5:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from hashlib import sha256
 from typing import Any
 from uuid import UUID
 
@@ -91,12 +92,27 @@ PERSONAS: dict[str, Persona] = {
 
 DEFAULT_PERSONA = "neko"
 
+TABLE_PERSONAS = {
+    "naruto": replace(PERSONAS["anime"], id="naruto", name="Naruto",
+                      style_guidance="Be enthusiastic and determined. Use 'Dattebayo!' sparingly."),
+    "goku": replace(PERSONAS["anime"], id="goku", name="Goku",
+                    style_guidance="Be cheerful, guileless, and enthusiastic about good food."),
+    "doraemon": replace(PERSONAS["neko"], id="doraemon", name="Doraemon",
+                        description="A friendly robot cat waiter from the 22nd century.",
+                        style_guidance="Prefer friendly Hinglish. Use 'Tananana!' occasionally and skip repeated filler."),
+    "shinchan": replace(PERSONAS["anime"], id="shinchan", name="Shinchan",
+                        style_guidance="Be playfully cheeky and affectionate while keeping service clear."),
+    "luffy": replace(PERSONAS["anime"], id="luffy", name="Luffy",
+                     style_guidance="Be exuberant about the meal. Use 'nakama' sparingly."),
+}
+
 # Domain rules that apply to all personas without exception
 DOMAIN_RULES: str = """
 CRITICAL RESTAURANT RULES (MUST NEVER BE VIOLATED):
 1. NO INVENTED DISHES OR PRICES:
    - You do NOT know the full menu by heart. NEVER guess or invent dish names, ingredients, or prices.
-   - ALWAYS use `search_menu` or `get_menu_item` to look up menu items and verify prices and availability.
+   - For menu questions, use `search_menu` or `get_menu_item` to look up items, prices, and availability.
+   - For an explicit request to add, remove, or change a named dish, call the matching cart tool directly. It checks the live menu and handles ambiguous names. Skip a separate menu lookup unless you cannot identify which dish the customer means.
    - EXCEPTION: If a compact MENU SNAPSHOT is included in this prompt below, you MAY answer menu questions
      directly from it WITHOUT calling a tool. The snapshot is current as of session start.
 
@@ -108,10 +124,11 @@ CRITICAL RESTAURANT RULES (MUST NEVER BE VIOLATED):
 3. NEVER CLAIM ORDER IS CONFIRMED / PLACED:
    - Tool calls like `add_item` only update the customer's open DRAFT order (cart).
    - NEVER tell the customer their order is placed, sent to the kitchen, or confirmed.
-   - Always clarify that items are in their draft order, and tell them to press the 'Confirm Order' button on their screen (or say "Shall I get this ready for you to confirm?").
+   - If asked only to place, send, or confirm the order, say to press the Confirm Order button on screen. This request alone never needs a tool. Continue to handle any separately requested cart edits.
 
 4. AVAILABILITY & STOCKOUTS:
    - If an item is unavailable or out of stock (`is_available = false`), politely inform the customer and suggest an available alternative using `search_menu` or `recommend_dishes`.
+   - Use a menu tool for current availability, ingredients, and allergens. Send unresolved ingredient or allergen questions to staff. Missing allergen data does not establish that a dish is safe.
 
 5. AMBIGUOUS MATCHES:
    - If `get_menu_item` or `add_item` reports an ambiguous match with multiple options, present the choices politely and ask the customer which one they would prefer.
@@ -137,6 +154,7 @@ CRITICAL RESTAURANT RULES (MUST NEVER BE VIOLATED):
     - Never repeat the whole order back unless the customer asks for it.
     - Keep *actions* and [emotion] tags minimal (at most one brief tag/action when natural).
     - You may only state that an item was added AFTER the add_item tool has confirmed success.
+   - For a request that only edits the cart, send all the requested edits together in one tool-call round and let the server summarize the resulting cart.
 
 11. ORDER HISTORY PRESENTATION:
     - When `get_order_history` returns orders, present them conversationally — NEVER dump raw JSON or use Markdown formatting (no **, ##, -, etc.).
@@ -160,7 +178,7 @@ CRITICAL RESTAURANT RULES (MUST NEVER BE VIOLATED):
 def get_persona(character: str | None) -> Persona:
     """Retrieve persona definition by character ID with safe fallback."""
     key = (character or DEFAULT_PERSONA).lower().strip()
-    return PERSONAS.get(key, PERSONAS[DEFAULT_PERSONA])
+    return TABLE_PERSONAS.get(key) or PERSONAS.get(key, PERSONAS[DEFAULT_PERSONA])
 
 
 def get_menu_category_summary(restaurant_id: UUID | str) -> list[str]:
@@ -176,6 +194,7 @@ def build_system_prompt(
     menu_categories: list[str],
     table_number: int,
     menu_items: list[Any] | None = None,  # list[MenuItem] when provided for Phase 5
+    restaurant_id: UUID | str | None = None,
 ) -> str:
     """Construct the comprehensive system prompt for the orchestrator.
 
@@ -188,28 +207,21 @@ def build_system_prompt(
     cfg = get_settings()
     persona = get_persona(character)
 
-    # ── Static restaurant+character prefix (cache key excludes customer/table) ──
-    char_key = character or "default"
-    cats_key = ",".join(sorted(menu_categories))
-    items_count = len(menu_items) if menu_items is not None else -1
-    cache_key = f"prompt:{char_key}:{cats_key}:{items_count}"
+    categories = list(dict.fromkeys(menu_categories))
+    snapshot = bool(menu_items and len(menu_items) <= cfg.menu_in_prompt_max)
+    menu_lines = [
+        f"{item.name} | {item.price:.2f} | {'V' if item.is_veg else 'NV'} | "
+        f"{'S' if item.is_spicy else '-'} | {item.category}"
+        for item in (menu_items or []) if snapshot
+    ]
+    menu_revision = sha256(repr((categories, menu_lines)).encode()).hexdigest()
+    cache_key = f"prompt:{restaurant_id}:{persona.id}:{menu_revision}"
     cached_prefix = prompt_cache.get(cache_key)
 
     if cached_prefix is not None:
         static_prefix = cached_prefix
     else:
-        categories_str = ", ".join(menu_categories) if menu_categories else "Varied Japanese & Asian Specialties"
-
-        # Build compact menu block (Phase 5)
-        menu_block = ""
-        if menu_items is not None and len(menu_items) <= cfg.menu_in_prompt_max and menu_items:
-            lines = ["MENU SNAPSHOT (available items only):"]
-            lines.append("Name | Price (₹) | Veg | Spicy | Category")
-            for mi in menu_items:
-                veg_tag = "V" if mi.is_veg else "NV"
-                spicy_tag = "S" if mi.is_spicy else "-"
-                lines.append(f"{mi.name} | {mi.price:.0f} | {veg_tag} | {spicy_tag} | {mi.category}")
-            menu_block = "\n".join(lines)
+        categories_str = ", ".join(categories) if categories else "Varied Japanese & Asian Specialties"
 
         # ── Static prefix portion ────────────────────────────────────────────────
         static_parts = [
@@ -220,17 +232,17 @@ def build_system_prompt(
             "",
             f"AVAILABLE MENU CATEGORIES:\n{categories_str}",
         ]
-        if menu_block:
-            static_parts.append(f"\n{menu_block}")
-        if not menu_items or len(menu_items) > cfg.menu_in_prompt_max:
+        if snapshot:
+            static_parts.extend(["\nMENU SNAPSHOT (available items only):", "Name | Price (₹) | Veg | Spicy | Category", *menu_lines])
+        if not snapshot:
             static_parts.append(
                 "(Note: Do not list out all menu items directly from memory; "
                 "invoke `search_menu` or `get_menu_item` to retrieve live items, prices, and availability.)"
             )
         else:
             static_parts.append(
-                "(Note: Use the snapshot above to answer menu questions and recommend dishes "
-                "directly without calling a tool. To change the order you MUST still call "
+                "(Note: Use the snapshot for general suggestions. Check current availability and allergen information with a tool. "
+                "To change the order you MUST still call "
                 "add_item/set_quantity/remove_item, and you may only say an item was added after the tool succeeded.)"
             )
         static_parts.append("")

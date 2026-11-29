@@ -30,13 +30,13 @@ from maneki.orchestrator import (
 )
 from maneki.services.conversations import load_messages
 from maneki.services.drafts import get_current_draft
-from maneki.services.token import issue_token
 from maneki.services.personas import (
     DEFAULT_PERSONA,
     PERSONAS,
     build_system_prompt,
     get_persona,
 )
+from maneki.services.token import issue_token
 
 
 @pytest.fixture
@@ -367,6 +367,7 @@ async def test_scripted_end_to_end_conversation(
     assert "Chicken Ramen" in t1_combined
 
     # ── Turn 2: Add Item ──
+    requests_before_cart_edit = len(respx.calls)
     respx.post(cfg.nvidia_endpoint).mock(
         side_effect=[
             httpx.Response(
@@ -415,13 +416,15 @@ async def test_scripted_end_to_end_conversation(
         table_number=4,
         customer_id=cid,
         character="neko",
-        user_message="Add 2 Chicken Ramen",
+        user_message="Add 2 Chicken Ramen, extra hot",
     ):
         t2_events.append(chunk)
 
     t2_combined = "".join(t2_events)
     assert "event: draft" in t2_combined
     assert "Chicken Ramen" in t2_combined
+    assert "Your cart has 2" in t2_combined
+    assert len(respx.calls) == requests_before_cart_edit + 1
 
     # Verify draft in DB
     draft = get_current_draft(sid, rid)
@@ -477,7 +480,7 @@ async def test_scripted_end_to_end_conversation(
         table_number=4,
         customer_id=cid,
         character="neko",
-        user_message="Change Chicken Ramen quantity to 1",
+        user_message="Could you change my Chicken Ramen quantity to 1?",
     ):
         t3_events.append(chunk)
 
@@ -552,6 +555,48 @@ async def test_scripted_end_to_end_conversation(
     assert len(tool_msgs) >= 4
     assistant_msgs = [m for m in msgs if m.role == "assistant"]
     assert len(assistant_msgs) == 4
+
+
+@pytest.mark.asyncio
+async def test_exact_hinglish_order_updates_cart_without_model(
+    test_data: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NVIDIA_API_KEY", "")
+    get_settings.cache_clear()
+    sid, rid = test_data["session_id"], test_data["restaurant_id"]
+    events = [event async for event in stream_orchestrator_chat(
+        session_id=sid, restaurant_id=rid,
+        table_number=4, customer_id=None, character="neko",
+        user_message="Bhai do Chicken Ramen laga do",
+    )]
+    assert "event: draft" in "".join(events)
+    assert "Your cart has 2" in "".join(events)
+    draft = get_current_draft(sid, rid)
+    assert [(item.name, item.qty) for item in draft.items] == [("Chicken Ramen", 2)]
+
+    events = [event async for event in stream_orchestrator_chat(
+        session_id=sid, restaurant_id=rid,
+        table_number=4, customer_id=None, character="neko",
+        user_message="2 Chicken Ramen?",
+    )]
+    assert "event: draft" not in "".join(events)
+    assert get_current_draft(sid, rid).items[0].qty == 2
+
+
+@pytest.mark.asyncio
+async def test_explicit_confirmation_does_not_call_model(
+    test_data: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NVIDIA_API_KEY", "")
+    get_settings.cache_clear()
+    events = [event async for event in stream_orchestrator_chat(
+        session_id=test_data["session_id"], restaurant_id=test_data["restaurant_id"],
+        table_number=4, customer_id=None, character="neko",
+        user_message="Yes please place and confirm the order right now",
+    )]
+    assert "event: done" in "".join(events)
+    assert "Tap Confirm Order" in "".join(events)
+    assert "event: draft" not in "".join(events)
 
 
 # ── 5. REST API SSE Route ─────────────────────────────────────────────────────

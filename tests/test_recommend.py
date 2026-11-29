@@ -238,6 +238,15 @@ def test_save_and_load_messages() -> None:
     assert msgs[2].content == "What ramen do you have?"
 
 
+def test_load_messages_limits_newest_visible_turns() -> None:
+    save_message(SESSION_ID, REST_ID, role="user", content="Old request")
+    save_message(SESSION_ID, REST_ID, role="assistant", content="Recent options")
+    save_message(SESSION_ID, REST_ID, role="tool", content="Internal result")
+    save_message(SESSION_ID, REST_ID, role="user", content="Two more of those")
+    messages = load_messages(SESSION_ID, REST_ID, limit=2, roles=("user", "assistant"))
+    assert [message.content for message in messages] == ["Recent options", "Two more of those"]
+
+
 def test_load_messages_empty_for_new_session() -> None:
     """Loading messages for a session with no conversation returns an empty list."""
     msgs = load_messages(GUEST_SESSION_ID, REST_ID)

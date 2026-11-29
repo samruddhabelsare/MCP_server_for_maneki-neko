@@ -23,7 +23,8 @@ from fastapi import APIRouter, Depends, Header, Query
 from pydantic import BaseModel, Field
 
 from maneki.config import get_settings
-from maneki.errors import UnauthorizedError
+from maneki.db import get_db
+from maneki.errors import ItemNotFoundError, UnauthorizedError
 from maneki.services.analytics import feedback_summary as svc_feedback_summary
 from maneki.services.analytics import sales_summary as svc_sales_summary
 from maneki.services.auth import current_admin_auth
@@ -32,21 +33,38 @@ from maneki.services.menu import (
     set_item_availability_by_id,
     update_item_price_by_id,
 )
-from maneki.services.orders import list_active_orders, update_order_status
+from maneki.services.orders import get_order, list_active_orders, update_order_status
+from maneki.staff_api import Staff, require_staff_scope, staff_identity
 
 router = APIRouter(tags=["Admin & KDS"])
 
 
 def verify_admin(
     x_admin_key: Annotated[str | None, Header(alias="X-Admin-Key")] = None,
-) -> None:
+    authorization: Annotated[str | None, Header()] = None,
+) -> Staff | None:
     """Validate that the incoming request contains a valid admin API key."""
+    if authorization:
+        return staff_identity(authorization)
     if current_admin_auth.get():
-        return
+        return None
 
     cfg = get_settings()
     if not x_admin_key or not secrets.compare_digest(x_admin_key, cfg.admin_api_key):
         raise UnauthorizedError("Invalid or missing admin key")
+    return None
+
+
+AdminCredential = Annotated[Staff | None, Depends(verify_admin)]
+
+
+def _require_menu_scope(staff: Staff | None, item_id: UUID) -> None:
+    if staff is None:
+        return
+    rows = get_db().table("menu_items").select("restaurant_id").eq("id", str(item_id)).limit(1).execute().data
+    if not rows:
+        raise ItemNotFoundError(str(item_id))
+    require_staff_scope(staff, rows[0]["restaurant_id"], "admin")
 
 
 # ── Request Models ────────────────────────────────────────────────────────────
@@ -65,24 +83,29 @@ class UpdatePriceRequest(BaseModel):
 
 # ── KDS Endpoints ─────────────────────────────────────────────────────────────
 
-@router.get("/admin/orders/active", dependencies=[Depends(verify_admin)])
-async def get_active_orders(
+@router.get("/admin/orders/active")
+def get_active_orders(
     restaurant_id: Annotated[UUID, Query(description="UUID of the restaurant")],
+    staff: AdminCredential,
 ) -> dict[str, Any]:
     """Fetch active orders (pending, preparing, ready) for KDS display.
 
     Items include resolved `is_veg` boolean flags and are sorted chronologically.
     """
+    require_staff_scope(staff, restaurant_id, "admin", "kds")
     orders = list_active_orders(restaurant_id)
     return {"orders": orders}
 
 
-@router.patch("/orders/{order_id}/status", dependencies=[Depends(verify_admin)])
-async def patch_order_status(
+@router.patch("/orders/{order_id}/status")
+def patch_order_status(
     order_id: UUID,
     payload: UpdateOrderStatusRequest,
+    staff: AdminCredential,
 ) -> dict[str, Any]:
     """Advance or update the lifecycle status of an order."""
+    if staff:
+        require_staff_scope(staff, get_order(order_id).restaurant_id, "admin", "kds")
     updated = update_order_status(order_id, payload.status)
     return {
         "success": True,
@@ -95,14 +118,16 @@ async def patch_order_status(
 
 # ── Admin Dashboard Endpoints ─────────────────────────────────────────────────
 
-@router.get("/admin/analytics/sales", dependencies=[Depends(verify_admin)])
-async def get_sales_analytics(
+@router.get("/admin/analytics/sales")
+def get_sales_analytics(
     restaurant_id: Annotated[UUID, Query(description="UUID of the restaurant")],
+    staff: AdminCredential,
     range: Annotated[str, Query(description="Time range: all | 1d | 7d | 1m | custom")] = "7d",
     start_date: Annotated[str | None, Query(description="Start date (YYYY-MM-DD) for custom range")] = None,
     end_date: Annotated[str | None, Query(description="End date (YYYY-MM-DD) for custom range")] = None,
 ) -> dict[str, Any]:
     """Retrieve sales and revenue analytics summary for the admin dashboard."""
+    require_staff_scope(staff, restaurant_id, "admin")
     data = svc_sales_summary(
         restaurant_id=str(restaurant_id),
         range=range,
@@ -125,12 +150,14 @@ async def get_sales_analytics(
     }
 
 
-@router.get("/admin/analytics/feedback", dependencies=[Depends(verify_admin)])
-async def get_feedback_analytics(
+@router.get("/admin/analytics/feedback")
+def get_feedback_analytics(
     restaurant_id: Annotated[UUID, Query(description="UUID of the restaurant")],
+    staff: AdminCredential,
     range: Annotated[str, Query(description="Time range: all | 7d | 1m")] = "7d",
 ) -> dict[str, Any]:
     """Retrieve feedback and rating analytics for the admin dashboard."""
+    require_staff_scope(staff, restaurant_id, "admin")
     data = svc_feedback_summary(
         restaurant_id=str(restaurant_id),
         range=range,
@@ -143,11 +170,13 @@ async def get_feedback_analytics(
     }
 
 
-@router.get("/admin/menu", dependencies=[Depends(verify_admin)])
-async def get_admin_menu(
+@router.get("/admin/menu")
+def get_admin_menu(
     restaurant_id: Annotated[UUID, Query(description="UUID of the restaurant")],
+    staff: AdminCredential,
 ) -> dict[str, Any]:
     """Retrieve complete menu catalog including sold out / inactive items."""
+    require_staff_scope(staff, restaurant_id, "admin")
     items = load_menu(restaurant_id, include_unavailable=True)
     return {
         "items": [
@@ -166,12 +195,14 @@ async def get_admin_menu(
     }
 
 
-@router.patch("/admin/menu/{item_id}/availability", dependencies=[Depends(verify_admin)])
-async def patch_item_availability(
+@router.patch("/admin/menu/{item_id}/availability")
+def patch_item_availability(
     item_id: UUID,
     payload: UpdateAvailabilityRequest,
+    staff: AdminCredential,
 ) -> dict[str, Any]:
     """Toggle item stock status (available / sold out)."""
+    _require_menu_scope(staff, item_id)
     set_item_availability_by_id(item_id, payload.is_available)
     return {
         "success": True,
@@ -180,12 +211,14 @@ async def patch_item_availability(
     }
 
 
-@router.patch("/admin/menu/{item_id}/price", dependencies=[Depends(verify_admin)])
-async def patch_item_price(
+@router.patch("/admin/menu/{item_id}/price")
+def patch_item_price(
     item_id: UUID,
     payload: UpdatePriceRequest,
+    staff: AdminCredential,
 ) -> dict[str, Any]:
     """Update item price."""
+    _require_menu_scope(staff, item_id)
     update_item_price_by_id(item_id, payload.price)
     return {
         "success": True,

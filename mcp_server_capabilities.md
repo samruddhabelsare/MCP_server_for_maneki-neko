@@ -69,9 +69,9 @@ The Maneki Neko backend operates across **two distinct architectural layers** de
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
 │ Supabase / PostgreSQL Engine & RPC Functions                                           │
 │                                                                                        │
-│  ├─ draft_apply(p_session_id, p_restaurant_id, p_op, p_name, p_qty, p_price, p_inst)   │
+│  ├─ dining_draft(p_session_id, p_restaurant_id, p_op, p_name, p_qty, p_price, p_inst)   │
 │  │    └─ SELECT ... FOR UPDATE atomic row-level lock (add / set / remove / clear)      │
-│  ├─ confirm_draft(p_session_id, p_items, p_total)                                      │
+│  ├─ confirm_dining_draft(p_session_id, p_draft_id, p_revision)                                      │
 │  │    └─ Atomic order creation & total recalculation from live menu_items table        │
 │  └─ Relational Tables: restaurants, menu_items, customers, sessions, order_drafts,     │
 │                        orders, feedback, conversations, messages                       │
@@ -88,7 +88,7 @@ The AI orchestrator and server architecture are engineered specifically for **su
 - **Thinking / CoT Suppression**: Enforces `chat_template_kwargs: {"thinking": False}` on NVIDIA Nemotron models, completely eliminating internal reasoning dumps and immediately outputting conversational speech.
 - **Pre-Tool Conversational Acknowledgment**: Persona prompting instructs the model to stream an immediate single acknowledgement sentence (e.g., *"Ek second, check karta hoon..."* or *"Let me check that for you right away!"*) before firing tool calls. The customer receives instant visual feedback while tool execution takes place.
 - **Compact Menu Snapshot in Prompt**: When a restaurant has $\le$ `MENU_IN_PROMPT_MAX` (default 60) available dishes, a formatted snapshot is injected into the system prompt. The model answers menu queries and provides recommendations directly without tool call overhead. Order mutations (`add_item`, `set_quantity`, `remove_item`) still invoke tools for transactional consistency.
-- **Atomic Single-Roundtrip Draft RPC (`draft_apply`)**: Postgres RPC executes row-level `SELECT ... FOR UPDATE` locks on the open draft row, serializing additions and modifications in a single database round trip and preventing lost-update race conditions.
+- **Atomic Single-Roundtrip Draft RPC (`dining_draft`)**: Postgres RPC executes row-level `SELECT ... FOR UPDATE` locks on the open draft row, serializing additions and modifications in a single database round trip and preventing lost-update race conditions.
 - **Immediate Draft Broadcasts**: Whenever a tool mutates a cart, an `event: draft` is emitted into the SSE stream immediately prior to subsequent model generation rounds.
 - **Concurrent Context Gathering**: Uses `asyncio.gather` and `asyncio.to_thread` to fetch customer profiles, menu categories, and message histories concurrently.
 - **Connection Keep-Alive & HTTP/2**: Persistent `httpx.AsyncClient` with pooled keep-alive connections to NVIDIA NIM and Supabase, supporting HTTP/2 multiplexing when the `h2` library is available.
@@ -101,8 +101,8 @@ The AI orchestrator and server architecture are engineered specifically for **su
 
 | Area | Header Requirement | Description |
 | :--- | :--- | :--- |
-| **Customer Endpoints** | Optional: `Authorization: Bearer <session_id>` | Validates that caller has access to the requested dining session. |
-| **KDS & Admin Endpoints** | Required: `X-Admin-Key: <ADMIN_API_KEY>` | Protects all kitchen display, order status updates, analytics, and menu management routes. |
+| **Customer Endpoints** | Required: `Authorization: Bearer <session_token>` | Validates that caller has access to the requested dining session. |
+| **KDS & Admin Endpoints** | Staff bearer token or internal `X-Admin-Key` | Browser roles and restaurant membership control staff access. |
 
 ---
 
@@ -135,39 +135,20 @@ Content-Type: application/json
 {
   "restaurant_id": "e709b814-b895-4c2a-bec2-dad69019ccde",
   "table_number": 3,
-  "phone": "+919876543210",    // Optional: auto-normalized to +91-XXXXX-XXXXX
-  "name": "Riya",              // Optional: customer name
-  "preferences": ["spicy"],    // Optional: dietary tags (e.g. "veg", "spicy")
   "character": "neko",         // Persona: "neko" | "butler" | "chef" | "anime" | "zen"
-  "guest": false               // true = anonymous session, no profile saved
+  "guest": true                // Start a guest visit without linking a profile
 }
 ```
-- **Behavior**:
-  - If `phone` is provided, normalizes phone number and upserts into `customers` table, automatically incrementing `visit_count` on return visits.
-  - If `guest: true`, customer profile linking is bypassed.
-- **Response**:
-  ```json
-  {
-    "ok": true,
-    "session_id": "923b17bd-a33c-4c9e-a322-02115353bffe",
-    "restaurant_id": "e709b814-b895-4c2a-bec2-dad69019ccde",
-    "table_number": 3,
-    "customer": {
-      "id": "c1a2b3c4-...",
-      "name": "Riya",
-      "phone": "+91-98765-43210",
-      "visit_count": 2,
-      "preferences": ["spicy"]
-    },
-    "character": "neko",
-    "expires_at": "2026-10-23T21:30:00Z"
-  }
-  ```
+The table must be active for the selected restaurant. The response includes `session_id`, signed `session_token`, and `expires_at`. Use the ID in URLs and the token in the bearer header.
+
+Send `POST /sessions/{id}/identify` with the signed dining token and a Supabase `access_token` from a verified phone sign-in to link the guest visit to a profile. The optional `name` and `preferences` fields update that restaurant's customer profile. Order history is scoped to that restaurant and verified profile.
+
+`GET /sessions/{id}/state` returns the current draft, confirmed rounds, outstanding total, and table request statuses. Refreshing the page can restore state from this route and conversation history from `/messages`.
 
 #### Get Conversation History (Page Refresh / Tab Restoration)
 ```http
 GET /sessions/{id}/messages
-Authorization: Bearer <session_id>
+Authorization: Bearer <session_token>
 ```
 - **Response**: Last 50 messages in chronological order.
   ```json
@@ -199,7 +180,7 @@ Authorization: Bearer <session_id>
 #### Get Customer Past Order History
 ```http
 GET /sessions/{id}/history
-Authorization: Bearer <session_id>
+Authorization: Bearer <session_token>
 ```
 - **Response**: Up to 10 past confirmed orders for the authenticated customer profile.
 
@@ -209,7 +190,7 @@ Authorization: Bearer <session_id>
 
 ```http
 POST /sessions/{id}/chat
-Authorization: Bearer <session_id>
+Authorization: Bearer <session_token>
 Content-Type: application/json
 
 {
@@ -253,7 +234,7 @@ Content-Type: application/json
 #### View Current Open Draft
 ```http
 GET /sessions/{id}/draft
-Authorization: Bearer <session_id>
+Authorization: Bearer <session_token>
 ```
 - **Response**:
   ```json
@@ -261,6 +242,7 @@ Authorization: Bearer <session_id>
     "ok": true,
     "draft": {
       "draft_id": "11223344-...",
+      "revision": 2,
       "items": [
         {
           "name": "Miso Ramen",
@@ -279,31 +261,32 @@ Authorization: Bearer <session_id>
 #### Set Item Quantity (UI +/- Buttons)
 ```http
 PATCH /sessions/{id}/draft/items/{name}
-Authorization: Bearer <session_id>
+Authorization: Bearer <session_token>
 Content-Type: application/json
 
-{ "qty": 3 }
+{ "draft_id": "11223344-...", "revision": 2, "qty": 3 }
 ```
 - *Note:* Setting `qty: 0` automatically removes the item from the draft.
 
 #### Remove Item Completely (UI ✕ Button)
 ```http
-DELETE /sessions/{id}/draft/items/{name}
-Authorization: Bearer <session_id>
+DELETE /sessions/{id}/draft/items/{name}?draft_id=<draft_id>&revision=<revision>
+Authorization: Bearer <session_token>
 ```
 
 ---
 
 ### 3.5 Order Placement, Polling & Billing
 
-#### Confirm Order ("Place Order" Button)
+#### Confirm Order
 ```http
 POST /sessions/{id}/confirm
-Authorization: Bearer <session_id>
+Authorization: Bearer <session_token>
+Content-Type: application/json
+
+{ "draft_id": "11223344-...", "revision": 2 }
 ```
-- **Execution**: Atomically executes Postgres `confirm_draft` RPC.
-- **Safety**: Re-reads prices from the live `menu_items` table and recalculates total.
-- **Idempotency**: Repeated calls return the already placed order without duplicate placement.
+The transaction validates the locked draft and live menu. A changed draft or price returns `409 draft_changed` so the diner can review the refreshed cart. A sold-out item remains in the cart for the diner to remove. Repeat the same confirmation after a lost response to retrieve the existing order. The next round uses a new draft ID.
 - **Response**:
   ```json
   {
@@ -326,7 +309,8 @@ Authorization: Bearer <session_id>
 
 #### Poll Order Status
 ```http
-GET /orders/{id}/status
+GET /orders/{id}/status?session_id=<session_id>
+Authorization: Bearer <session_token>
 ```
 - **Response**:
   ```json
@@ -352,7 +336,8 @@ Content-Type: application/json
 
 #### Submit Customer Feedback
 ```http
-POST /orders/{id}/feedback
+POST /orders/{id}/feedback?session_id=<session_id>
+Authorization: Bearer <session_token>
 Content-Type: application/json
 
 {
@@ -363,6 +348,10 @@ Content-Type: application/json
 - Rating must be an integer between 1 and 5.
 
 ---
+
+### Table requests and staff sign-in
+
+Send `POST /sessions/{id}/requests` with `{"kind":"staff"}` or `{"kind":"bill","payment_method":"card"}`. Repeated requests of the same kind return the open request. A signed staff token from `POST /staff/login` authorizes `GET /staff/requests` and `PATCH /staff/requests/{id}` for the staff member's restaurant. The kitchen can acknowledge or resolve staff requests and record a received payment for all delivered rounds of a bill.
 
 ### 3.6 Kitchen Display System (KDS) REST Endpoints
 
@@ -554,8 +543,8 @@ Bound to the active dining session. Called autonomously by the AI orchestrator.
 | `search_menu` | `query?: str`, `category?: str`, `veg_only?: bool = False`, `spicy?: bool \| None = None`, `max_price?: float \| None = None`, `limit?: int = 10` | Searches available dishes using multi-attribute AND filters. Limit capped at 50. Uses menu cache. |
 | `get_menu_item` | `name: str` | Resolves item by name: Exact ➔ Prefix ➔ Contains matching. Detects ambiguity and returns candidate list if multiple matches exist. |
 | `get_current_order` | `{}` | Returns open draft order items, subtotals, item count, and total cart amount. |
-| `add_item` | `name: str`, `qty?: int = 1`, `instructions?: str = ""` | Validates live menu availability and adds dish to draft cart. Accumulates quantity if already present. Capped to 200 char instructions. Executes `draft_apply` RPC. |
-| `remove_item` | `name: str` | Removes an item completely from the open draft cart via `draft_apply` RPC. |
+| `add_item` | `name: str`, `qty?: int = 1`, `instructions?: str = ""` | Validates live menu availability and adds dish to draft cart. Accumulates quantity if already present. Capped to 200 char instructions. Executes `dining_draft` RPC. |
+| `remove_item` | `name: str` | Removes an item completely from the open draft cart via `dining_draft` RPC. |
 | `set_quantity` | `name: str`, `qty: int` | Sets absolute quantity in draft. `qty: 0` removes the item. Validates availability for positive quantities. |
 | `clear_order` | `{}` | Clears all items from the current open draft order cart. |
 | `get_order_status` | `{}` | Checks the kitchen preparation status of the latest non-billed active order for this session's table. |
@@ -628,39 +617,10 @@ The server implements **5 distinct waiter personas** configurable via the `chara
 
 ### Stored Procedures (Postgres RPC)
 
-#### 1. `draft_apply`
-```sql
-draft_apply(
-  p_session_id    uuid,
-  p_restaurant_id uuid,
-  p_op            text,       -- 'add' | 'set' | 'remove' | 'clear'
-  p_name          text,
-  p_qty           integer,
-  p_price         numeric,
-  p_instructions  text
-) RETURNS SETOF order_drafts
-```
-- Locks the open draft row using `SELECT ... FOR UPDATE` (or inserts one if none exists).
-- Performs the specified operation on the `items` JSONB array:
-  - `add`: Accumulates quantity if dish already present, otherwise appends.
-  - `set`: Overwrites absolute quantity (deletes if `p_qty = 0`).
-  - `remove`: Filters out matching dish name (case-insensitive).
-  - `clear`: Empties the items array.
-- Persists changes and returns the updated draft in a single atomic transaction.
-
-#### 2. `confirm_draft`
-```sql
-confirm_draft(
-  p_session_id uuid,
-  p_items      jsonb,
-  p_total      numeric
-) RETURNS SETOF orders
-```
-- Atomically marks the open draft as `confirmed`.
-- Creates a new record in `orders` with initial status `pending`.
-- Links `order_id` back to the draft for strict idempotency.
-
----
+- `dining_draft` serializes creation and edits for the session's one open draft. Writes check the expected draft ID and revision.
+- `confirm_dining_draft` validates and confirms a specific draft revision under the same session lock.
+- `identify_dining_session` links the verified customer to the visit and updates the customer profile in one transaction.
+- `request_table_service` and `settle_table_bill` handle the open request and the combined bill for the visit.
 
 ## 7. Environment Variables Reference
 
@@ -692,3 +652,11 @@ confirm_draft(
 | `SESSION_TTL_HOURS` | Integer | Session lifespan in hours | `6` |
 | `LOG_LEVEL` | String | Application logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) | `INFO` |
 | `PORT` | Integer | Web server listening port | `8000` |
+
+## Local verification and rollout
+
+Apply the web app's base schema and restaurant login and table migrations, then apply the MCP migrations in numeric order. Existing installations with migrations 001–006 need 007 and 008. Roll out the web app and API together because these migrations move private browser operations to the authenticated API. Apply the app's cancelled-order migration if it has not been applied.
+
+Set a dedicated `SESSION_TOKEN_SECRET` in the Python environment. Rotate any previously exposed provider or admin keys and replace seeded staff PINs before using the app with customer data. Configure Supabase phone sign-in and an SMS provider for customer profiles. Guest ordering works without SMS. Provision new restaurants, tables, and staff accounts through the Supabase SQL editor after migration 008.
+
+Run the Python tests with `python -m pytest`. For database integration, install `@electric-sql/pglite` in a temporary folder, set `PGLITE_MODULE` to the installed package directory, and run `node tests/dining_database.mjs`. The script loads the migrations in an in-memory PostgreSQL database and checks price changes, sold-out items, confirmation replay, multiple rounds, bill settlement, and database permissions.

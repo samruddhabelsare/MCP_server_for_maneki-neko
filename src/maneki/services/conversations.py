@@ -58,26 +58,36 @@ def save_message(
     Creates the conversation row if it does not yet exist.
     Role must be one of: 'user', 'assistant', 'tool'.
     """
-    conv = get_or_create_conversation(session_id, restaurant_id)
-    db = get_db()
+    return save_messages(session_id, restaurant_id, [{
+        "role": role, "content": content, "tool_name": tool_name, "tool_call_id": tool_call_id,
+    }])[0]
 
-    new_row: dict[str, Any] = {
+
+def save_messages(
+    session_id: UUID | str,
+    restaurant_id: UUID | str,
+    entries: list[dict[str, Any]],
+) -> list[Message]:
+    """Persist a group of messages with one conversation lookup and one insert."""
+    conv = get_or_create_conversation(session_id, restaurant_id)
+    rows = [{
         "id": str(uuid4()),
         "conversation_id": str(conv.id),
-        "role": role,
-        "content": content[:8000],  # cap content length
-        "tool_name": tool_name,
-        "tool_call_id": tool_call_id,
-    }
-    insert_res = db.table("messages").insert(new_row).execute()
-    insert_rows = cast(list[dict[str, Any]], insert_res.data) if insert_res.data else []
-    return _parse_message(insert_rows[0] if insert_rows else new_row)
+        "role": entry["role"],
+        "content": entry["content"][:8000],
+        "tool_name": entry.get("tool_name"),
+        "tool_call_id": entry.get("tool_call_id"),
+    } for entry in entries]
+    result = get_db().table("messages").insert(rows).execute()
+    return [_parse_message(row) for row in cast(list[dict[str, Any]], result.data or rows)]
 
 
 def load_messages(
     session_id: UUID | str,
     restaurant_id: UUID | str,
     limit: int = 50,
+    *,
+    roles: tuple[str, ...] = (),
 ) -> list[Message]:
     """Load the last `limit` messages for this session, oldest first.
 
@@ -87,6 +97,7 @@ def load_messages(
         get_db().table("conversations")
         .select("id")
         .eq("session_id", str(session_id))
+        .eq("restaurant_id", str(restaurant_id))
         .limit(1)
         .execute()
     )
@@ -96,16 +107,12 @@ def load_messages(
 
     conv_id = conv_rows[0]["id"]
     db = get_db()
-    res = (
-        db.table("messages")
-        .select("*")
-        .eq("conversation_id", str(conv_id))
-        .order("created_at", desc=False)
-        .limit(limit)
-        .execute()
-    )
+    query = db.table("messages").select("*").eq("conversation_id", str(conv_id))
+    if roles:
+        query = query.in_("role", list(roles))
+    res = query.order("created_at", desc=True).order("id", desc=True).limit(limit).execute()
     rows = cast(list[dict[str, Any]], res.data) if res.data else []
-    return [_parse_message(r) for r in rows]
+    return [_parse_message(r) for r in reversed(rows)]
 
 
 def _parse_conversation(raw: dict[str, Any]) -> Conversation:

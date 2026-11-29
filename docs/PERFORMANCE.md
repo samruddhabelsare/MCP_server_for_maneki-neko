@@ -1,5 +1,11 @@
 # Performance Architecture & Latency Optimization Guide
 
+## Current release checks
+
+The request path loads restaurant menus on demand. The prompt cache keys include the restaurant and menu content. Chat loads the newest diner-facing turns and checks the currently displayed cart when available. Cart-only turns can return the actual cart and total after one model round. The browser starts voice playback when it receives the final event.
+
+Run `python scripts/benchmark_toolcall.py` for offline schema checks, or add `--live` to score the configured NVIDIA model against synthetic utterances. Repeat `--case TC-01` with different case IDs for a smaller run. The live check measures the model's first round and compares its tool arguments with the expected arguments. Measure hosted startup, API processing, and browser audio separately. The timing values later in this guide describe the earlier implementation.
+
 ## 1. Overview & Objective
 
 In restaurant ordering conversational interfaces, conversation flow and perceived responsiveness are critical. Waiting several seconds for an AI waiter to acknowledge or answer a query results in friction and cart abandonment.
@@ -9,7 +15,7 @@ The latency optimization initiative targets **sub-1-second Time-To-First-Token (
 ### Core Invariants Preserved
 - **Public API & SSE Contract Unchanged**:
   - `event: token` `{"token": "..."}` — exact token streaming preserving all spacing and formatting.
-  - `event: draft` `{"draft": {...}}` — emitted immediately upon completion of any draft mutation tool.
+  - `event: draft` `{"draft": {...}}` — emitted after a tool-call batch finishes changing the cart.
   - `event: done` `{"message": "..."}` — final assembled message (includes `"timing"` payload when `DEBUG_TIMING=true`).
   - `event: cleared` `{"reason": "inactivity", "inactivity_timeout_minutes": N}` — emitted before the first token when the session was idle for longer than `INACTIVITY_TIMEOUT_MINUTES`. The UI should wipe the visible chat log on receipt.
   - `event: error` `{"ok": false, "error": "...", "message": "..."}`.
