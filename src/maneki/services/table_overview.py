@@ -12,6 +12,7 @@ from postgrest import SyncSelectRequestBuilder
 
 from maneki.config import get_settings
 from maneki.db import get_db
+from maneki.services.bots import active_waiter_character
 from maneki.services.conversations import REPLY_FAILURE_EVENT, REPLY_TURN_EVENT, TABLE_CHAT_HOURS
 
 ACTIVITY_MINUTES = 20
@@ -121,7 +122,7 @@ def _with_chat(
 def _record_session(visit: Visit, session: dict[str, Any]) -> None:
     visit.started_at = datetime.fromisoformat(session["created_at"])
     visit.expires_at = datetime.fromisoformat(session["expires_at"])
-    visit.character = session["character"]
+    visit.character = active_waiter_character(session["character"] or "neko")
     visit.record_activity(session["created_at"])
     chat = session["chat"]
     # PostgREST can represent the back-reference as a one-to-one or a one-to-many.

@@ -751,7 +751,7 @@ def test_rest_chat_endpoint_sse(test_data: dict[str, Any], monkeypatch: pytest.M
     token = issue_token(sid)
     resp = client.post(
         f"/sessions/{sid}/chat",
-        json={"message": "Hello!"},
+        json={"message": "Could you tell me about the menu?"},
         headers={"Authorization": f"Bearer {token}"},
     )
     assert resp.status_code == 200

@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     # ── Session / misc ──────────────────────────────────────────────────────
     session_ttl_hours: int = Field(default=6, ge=1)
     table_passes_required: bool = True
+    doraemon_for_all_tables: bool = True
     report_timezone: str = "Asia/Kolkata"
     log_level: str = Field(default="INFO")
     port: int = Field(default=8000, ge=1, le=65535)

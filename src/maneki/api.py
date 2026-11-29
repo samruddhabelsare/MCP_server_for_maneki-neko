@@ -46,7 +46,7 @@ from maneki.errors import ForbiddenError, ManekiError, SessionExpiredError, Unau
 from maneki.models import Session, ok
 from maneki.orchestrator import stream_orchestrator_chat
 from maneki.rate_limit import get_chat_rate_limit_key, limiter
-from maneki.services.bots import character_for_table
+from maneki.services.bots import active_waiter_character, character_for_table
 from maneki.services.conversations import (
     REPLY_FAILURE_EVENT,
     ReplyOutcome,
@@ -213,7 +213,7 @@ def create_session_endpoint(
         restaurant_id=str(session.restaurant_id),
         table_number=session.table_number,
         customer=customer_data,
-        character=session.character,
+        character=active_waiter_character(session.character),
         expires_at=session.expires_at.isoformat(),
         session_token=token,
     )
@@ -259,7 +259,7 @@ def dining_state(id: UUID, authorization: str | None = Header(default=None)) -> 
         draft=format_draft(draft), orders=[order.model_dump() for order in orders],
         outstanding_total=round(sum(order.total_amount for order in orders
                                     if order.status not in ("billed", "cancelled")), 2),
-        requests=requests, character=session.character, table_verified=_is_seated(session),
+        requests=requests, character=active_waiter_character(session.character), table_verified=_is_seated(session),
         verification_requested=session.verification_requested_at is not None,
     )
 
@@ -409,18 +409,19 @@ async def session_chat_endpoint(
     """
     session = await asyncio.to_thread(_verify_session_access, id, authorization)
     reply_turn = ReplyTurn()
+    character = active_waiter_character(session.character)
     generator = stream_orchestrator_chat(
         session_id=session.id,
         restaurant_id=session.restaurant_id,
         table_number=session.table_number,
         customer_id=session.customer_id,
-        character=session.character,
+        character=character,
         user_message=payload.message,
         reply_turn=reply_turn,
         **({"draft_id": payload.draft_id} if payload.draft_id else {}),
     )
     return StreamingResponse(
-        _observe_chat_reply(generator, session, reply_turn),
+        _observe_chat_reply(generator, session, reply_turn, character=character),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -432,10 +433,13 @@ async def session_chat_endpoint(
 
 async def _observe_chat_reply(
     chat: AsyncGenerator[str, None], session: Session, turn: ReplyTurn,
+    *, character: str | None = None,
 ) -> AsyncGenerator[str, None]:
     outcome: ReplyOutcome = "interrupted"
     try:
         async with aclosing(chat):
+            if character is not None:
+                yield f"event: waiter\ndata: {json.dumps({'character': character})}\n\n"
             async for event in chat:
                 if event.startswith("event: error\n"):
                     data = json.loads(event.partition("\ndata: ")[2])

@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
+from maneki.config import get_settings
 from maneki.main import app
 from maneki.staff_api import Staff, staff_identity
 from tests.conftest import FakeSupabase
@@ -20,8 +21,10 @@ def manager(monkeypatch: pytest.MonkeyPatch) -> Staff:
 
 
 def test_table_setup_and_personality_updates_apply_to_new_visits(
-    fake_db: FakeSupabase, manager: Staff,
+    fake_db: FakeSupabase, manager: Staff, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("DORAEMON_FOR_ALL_TABLES", "false")
+    get_settings.cache_clear()
     tenant = str(manager.restaurant_id)
     other = str(uuid4())
     table_id = str(uuid4())
@@ -73,6 +76,54 @@ def test_table_setup_and_personality_updates_apply_to_new_visits(
     old_visit = client.get(f"/sessions/{first['session_id']}/state", headers=auth)
     assert old_visit.status_code == 200, old_visit.text
     assert old_visit.json()["character"] == "Doraemon"
+
+
+def test_doraemon_override_applies_to_new_and_open_visits(
+    fake_db: FakeSupabase, manager: Staff, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant = str(manager.restaurant_id)
+    table_id = str(uuid4())
+    fake_db.seed("restaurant_tables", [
+        {"id": table_id, "restaurant_id": tenant, "table_number": 1, "is_active": True},
+        {"id": str(uuid4()), "restaurant_id": tenant, "table_number": 2, "is_active": True},
+    ])
+    fake_db.seed("bots", [
+        {"id": table_id, "restaurant_id": tenant, "table_number": 1, "character_mode": "Luffy"},
+    ])
+    client = TestClient(app)
+
+    def visit(number: int) -> dict:
+        response = client.post("/sessions", json={
+            "restaurant_id": tenant, "table_number": number, "character": "Goku", "guest": True,
+        })
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    monkeypatch.setenv("DORAEMON_FOR_ALL_TABLES", "false")
+    get_settings.cache_clear()
+    already_open = visit(1)
+    assert already_open["character"] == "Luffy"
+
+    monkeypatch.setenv("DORAEMON_FOR_ALL_TABLES", "true")
+    get_settings.cache_clear()
+    assert visit(1)["character"] == "Doraemon"
+    assert visit(2)["character"] == "Doraemon"
+    catalogue = client.get("/staff/bots").json()
+    assert catalogue["doraemon_for_all_tables"] is True
+    assert catalogue["data"][0]["character_mode"] == "Luffy"
+
+    root = f"/sessions/{already_open['session_id']}"
+    auth = {"Authorization": "Bearer " + already_open["session_token"]}
+    assert client.get(root + "/state", headers=auth).json()["character"] == "Doraemon"
+    chat = client.post(root + "/chat", headers=auth, json={"message": "Kaise ho?"})
+    assert chat.status_code == 200
+    assert chat.text.startswith('event: waiter\ndata: {"character": "Doraemon"}')
+    assert "Main ekdum badhiya hoon" in chat.text
+
+    monkeypatch.setenv("DORAEMON_FOR_ALL_TABLES", "false")
+    get_settings.cache_clear()
+    assert client.get(root + "/state", headers=auth).json()["character"] == "Luffy"
+    assert visit(2)["character"] == "Goku"
 
 
 def test_logs_use_recent_customer_messages_for_the_authorized_table(

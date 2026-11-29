@@ -222,7 +222,7 @@ def bots(staff: StaffIdentity) -> dict[str, Any]:
         return {"data": rows}
     tables = (db.table("restaurant_tables").select("table_number,label,is_active").eq("restaurant_id", tenant)
               .order("table_number").execute().data)
-    return {"data": rows, "tables": tables}
+    return {"data": rows, "tables": tables, "doraemon_for_all_tables": get_settings().doraemon_for_all_tables}
 
 
 class BotCharacter(BaseModel):

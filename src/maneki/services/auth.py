@@ -10,6 +10,7 @@ from mcp.server.fastmcp import Context
 from maneki.config import get_settings
 from maneki.errors import ForbiddenError, SessionNotFoundError, UnauthorizedError
 from maneki.models import SessionContext
+from maneki.services.bots import active_waiter_character
 from maneki.services.sessions import get_session
 
 # ContextVar for in-process binding (orchestrator, tests, ASGI middleware)
@@ -38,7 +39,7 @@ def require_session(ctx: Context[Any, Any] | None = None) -> SessionContext:
             restaurant_id=session.restaurant_id,
             table_number=session.table_number,
             customer_id=session.customer_id,
-            character=session.character,
+            character=active_waiter_character(session.character),
         )
 
     if ctx is not None:
@@ -64,7 +65,7 @@ def require_session(ctx: Context[Any, Any] | None = None) -> SessionContext:
                 restaurant_id=session.restaurant_id,
                 table_number=session.table_number,
                 customer_id=session.customer_id,
-                character=session.character,
+                character=active_waiter_character(session.character),
             )
 
     raise UnauthorizedError("Session context required")
