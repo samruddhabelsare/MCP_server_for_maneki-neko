@@ -25,6 +25,13 @@ _DRINKS = re.compile(r"\b(?:beverages?|drinks?|juices?|mocktails?|tea|coffee)\b"
 _MAINS = re.compile(r"\b(?:mains?|curry|curries|rice|thali|combos?|ramen|noodles|entrées?|entrees?)\b")
 _NOT_MAINS = re.compile(r"\b(?:starters?|appetizers?|desserts?|breads?|sides?|snacks?)\b")
 _MEAL_AND_DRINK = re.compile(r"\b(?:main|meal|dish|food)\b.*\b(?:drink|beverage)\b")
+_SNACKS = re.compile(r"\b(?:snacks?|starters?|appetizers?|street food)\b")
+_DESSERTS = re.compile(r"\b(?:desserts?|sweets?|something sweet|kuch meetha)\b")
+_MEALS = re.compile(r"\b(?:meals?|mains?|main course)\b")
+_VEGETARIAN = re.compile(r"\b(?:vegetarian|veg)\b")
+_NON_VEGETARIAN = re.compile(r"\bnon[- ](?:veg|vegetarian)\b")
+_MILD = re.compile(r"\b(?:non[- ]spicy|not spicy|mild|don['’]t want (?:anything )?spicy|no spice|teekha nahi)\b")
+_SUGGESTION = re.compile(r"\b(?:recommend|suggest|looking for|just|please|something|prefer|kuch)\b")
 _NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "ek": 1, "do": 2}
 _QUANTITY_BEFORE = re.compile(r"\b([0-9]{1,2}|" + "|".join(_NUMBER_WORDS) + r")\s*(?:×|x\s+)?$")
 
@@ -55,7 +62,40 @@ def menu_mentions(text: str, menu: list[MenuItem]) -> list[tuple[MenuItem, int]]
 def is_grounded_menu_request(message: str) -> bool:
     """Check whether a guest turn can use a verified menu answer instead of a model round."""
     text = _name(message)
-    return any(pattern.search(text) for pattern in (_ALLERGY, _VEGAN, _PRICE, _BUDGET, _OPTIONS, _AVAILABILITY))
+    return _dining_preference(text) is not None or any(
+        pattern.search(text) for pattern in (_ALLERGY, _VEGAN, _PRICE, _BUDGET, _OPTIONS, _AVAILABILITY)
+    )
+
+
+def _dining_preference(text: str) -> tuple[str, re.Pattern[str]] | None:
+    """Identify a menu preference, including fragments answering the waiter."""
+    if not (_SUGGESTION.search(text) or _VEGETARIAN.search(text) or _MILD.search(text)):
+        return None
+    for request, kind, categories in (
+        (_SNACKS, "snacks", _SNACKS), (_DESSERTS, "desserts", _DESSERTS), (_MEALS, "main dishes", _MAINS),
+    ):
+        if request.search(text):
+            return kind, categories
+    return None
+
+
+def _preference_reply(text: str, menu: list[MenuItem], preference: tuple[str, re.Pattern[str]]) -> str:
+    kind, categories = preference
+    vegetarian = False if _NON_VEGETARIAN.search(text) else True if _VEGETARIAN.search(text) else None
+    mild = bool(_MILD.search(text))
+    spicy = "spicy" in text and not mild
+    choices = sorted(
+        (
+            item for item in menu
+            if categories.search(_name(item.category)) and (vegetarian is None or item.is_veg == vegetarian)
+            and (not mild or not item.is_spicy) and (not spicy or item.is_spicy)
+        ),
+        key=lambda item: (_money(item), item.name),
+    )[:2]
+    if not choices:
+        return f"I couldn’t find any available {kind} with those preferences. Would you like me to check another kind of dish?"
+    options = " or ".join(f"{item.name} at {_rupees(_money(item))}" for item in choices)
+    return f"Try {options}."
 
 
 def _price_reply(text: str, menu: list[MenuItem]) -> str | None:
@@ -103,8 +143,8 @@ def _budget_reply(text: str, match: re.Match[str], menu: list[MenuItem]) -> str 
                 replies.append(f"{first.name} with {second.name} is {_rupees(total)} ({verdict}).")
             return " ".join(replies)
 
-    veg_only = bool(re.search(r"\b(?:vegetarian|veg)\b", text)) and not re.search(r"\bnon[- ]veg", text)
-    no_spice = bool(re.search(r"\b(?:non[- ]spicy|not spicy|mild|don['’]t want (?:anything )?spicy|no spice)\b", text))
+    veg_only = bool(_VEGETARIAN.search(text)) and not _NON_VEGETARIAN.search(text)
+    no_spice = bool(_MILD.search(text))
     wants_spice = "spicy" in text and not no_spice
     named = {item.id for item, _ in menu_mentions(text, menu)}
     pool = [
@@ -159,6 +199,8 @@ def grounded_menu_reply(message: str, menu: list[MenuItem]) -> str | None:
         if dishes:
             return "We have " + ", ".join(f"{item.name} at {_rupees(_money(item))}" for item in dishes[:6]) + "."
         return f"I couldn’t find any available {options[1]} on this menu."
+    if (preference := _dining_preference(text)) and not menu_mentions(text, menu):
+        return _preference_reply(text, menu, preference)
     availability = _AVAILABILITY.search(text)
     if availability:
         requested = availability[1].removeprefix("any ").removeprefix("the ")

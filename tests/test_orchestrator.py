@@ -609,11 +609,12 @@ async def test_verified_showcase_answers_and_multi_item_cart(
     fake_db.seed("menu_items", [
         {
             "id": str(uuid4()), "restaurant_id": str(rid), "name": name, "category": category, "price": price,
-            "is_veg": True, "is_spicy": False, "is_available": True,
+            "is_veg": True, "is_spicy": name == "Chilli Bites", "is_available": True,
         }
         for name, category, price in (
             ("Butter Naan", "Breads", 50), ("Garlic Naan", "Breads", 60), ("Mix Veg Curry", "Main Course", 180),
             ("Fresh Lime Soda", "Beverages", 60), ("Mango Lassi", "Beverages", 80),
+            ("Veg Sandwich", "Starters", 90), ("Chilli Bites", "Starters", 70), ("Kheer", "Desserts", 70),
         )
     ])
 
@@ -631,6 +632,11 @@ async def test_verified_showcase_answers_and_multi_item_cart(
     assert "Namaste, dost!" in greeting and "event: draft" not in greeting
     deciding = await ask("Can you help me choose?")
     assert "snack or a full meal" in deciding and "event: draft" not in deciding
+    snack = await ask("Mild and vegetarian, please. Just a light snack.")
+    assert "Veg Sandwich at ₹90.00" in snack and "Chilli Bites" not in snack and "event: draft" not in snack
+    dessert = await ask("I’m in the mood for something sweet.")
+    assert "Kheer at ₹70.00" in dessert and "event: draft" not in dessert
+    assert "Kheer at ₹70.00" in await ask("Kuch meetha?")
     thanks = await ask("Thanks Doraemon!")
     assert "Anytime, dost!" in thanks and "event: draft" not in thanks
 
