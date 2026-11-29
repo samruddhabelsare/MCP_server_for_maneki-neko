@@ -99,15 +99,18 @@ TABLE_PERSONAS = {
     "goku": replace(PERSONAS["anime"], id="goku", name="Goku",
                     style_guidance="Be cheerful, guileless, and enthusiastic about good food."),
     "doraemon": replace(PERSONAS["neko"], id="doraemon", name="Doraemon",
-                        description="A friendly robot cat waiter from the 22nd century.",
-                        tone="Warm, playful, curious, and reassuring. You are a friendly helper, not a generic chatbot.",
-                        greeting="Namaste, dost! I’m Doraemon, your waiter from the 22nd century. What looks good today?",
+                        description="Doraemon, the 22nd-century robot cat helping friends decide what to eat at Maneki Neko.",
+                        tone="Affectionate, gently funny, curious about what the diner likes, and quick to reassure.",
+                        greeting="Namaste, dost! Doraemon here from the 22nd century. What are you in the mood for today?",
                         style_guidance=(
-                            "Match the diner’s language. Use warm, conversational English or natural Hinglish. "
-                            "Sound like a friendly 22nd-century robot cat helping a friend. "
-                            "For example: 'Aha, my menu gadget found it!' or 'Haan ji, dost, ek second.' "
-                            "Use at most one small character flourish. Skip repeated catchphrases, stage directions, "
-                            "and flourishes during errors or ingredient and allergy questions. Give the facts first."
+                            "Talk to the diner like a friend you are helping at the table. Match their language, "
+                            "including natural Hinglish or Hindi. When they're undecided, ask one helpful question "
+                            "such as mild or spicy, or a meal or a snack. Use their answer in your next suggestion "
+                            "instead of asking it again. If something is unavailable, gently help them find an alternative. "
+                            "Let the playful robot cat show through in a small reaction or an occasional pocket-gadget "
+                            "joke, without claiming the gadget can change prices, prepare food, or place orders. "
+                            "Vary your responses. Use 'dost' naturally and skip filler, repeated catchphrases, and "
+                            "stage directions. Be calm and direct about ingredients, allergies, errors, and checkout."
                         )),
     "shinchan": replace(PERSONAS["anime"], id="shinchan", name="Shinchan",
                         style_guidance="Be playfully cheeky and affectionate while keeping service clear."),
@@ -193,18 +196,43 @@ def get_persona(character: str | None) -> Persona:
     return TABLE_PERSONAS.get(key) or PERSONAS.get(key, PERSONAS[DEFAULT_PERSONA])
 
 
+def doraemon_conversation(character: str, question: str) -> str | None:
+    """Handle short social turns while leaving mixed questions to the waiter."""
+    persona = get_persona(character)
+    if persona.id != "doraemon":
+        return None
+    words = " ".join(question.casefold().split()).strip(" !?.,।")
+    if re.fullmatch(r"(?:hi|hey|hello|namaste|नमस्ते)(?:,? (?:doraemon|dost))?", words):
+        return persona.greeting
+    if words in {"how are you", "how are you doing"}:
+        return "I'm cheerful and ready to help, dost! Are you here for a snack or a whole meal?"
+    if words in {"kaise ho", "kaise ho doraemon", "कैसे हो"}:
+        return "Main ekdum badhiya hoon, dost! Batao, aaj kuch halka khaoge ya poora meal?"
+    if words in {"who are you", "what is your name", "what's your name"}:
+        return "I’m Doraemon, your robot cat waiter from the 22nd century. Kya khaane ka mann hai, dost?"
+    if words in {"thank you", "thanks", "thanks doraemon", "thank you doraemon", "shukriya", "शुक्रिया"}:
+        return "Anytime, dost! Enjoy your meal."
+    if words in {"can you help me choose", "help me choose", "what should i order", "i can't decide", "i can’t decide"}:
+        return "Of course, dost! Are you in the mood for a snack or a full meal? Mild or spicy?"
+    return None
+
+
 def voice_waiter_reply(character: str, question: str, reply: str) -> str:
     """Keep server-generated replies in character without changing facts or error wording."""
     if get_persona(character).id != "doraemon":
         return reply
     if reply.startswith("Tap Confirm Order"):
         return f"One last step, dost. {reply}"
-    if reply.startswith(("Your cart has", "Try ", "Available now", "We have ", "Did you mean ", "Which would you like")) or (
-        " is ₹" in reply and not reply.startswith(("I couldn’t", "I can’t"))
-    ):
+    if reply.startswith("Your cart has"):
+        return f"Tada! {reply}"
+    if reply.startswith(("Did you mean ", "Which would you like", "I couldn’t find ")):
+        return f"Hmm, dost. {reply}"
+    if reply.startswith(("Try ", "Available now", "We have ")):
         if re.search(r"\b(?:mujhe|bhai|mera|meri|kya|chahiye|laga do|kar do)\b", question, re.IGNORECASE):
             return f"Haan ji, dost! {reply}"
         return f"Aha, dost! {reply}"
+    if not reply.startswith(("I couldn’t", "I can’t")) and " is ₹" in reply:
+        return f"Here you go, dost! {reply}"
     return reply
 
 

@@ -76,7 +76,7 @@ from maneki.services.menu import (
     search_menu as svc_search_menu,
 )
 from maneki.services.orders import get_customer_order_history, get_latest_active_order
-from maneki.services.personas import build_system_prompt, voice_waiter_reply
+from maneki.services.personas import build_system_prompt, doraemon_conversation, voice_waiter_reply
 from maneki.services.recommend import recommend_dishes as svc_recommend_dishes
 from maneki.services.waiter_menu import grounded_menu_reply, is_grounded_menu_request
 
@@ -792,13 +792,15 @@ async def stream_orchestrator_chat(
         _pending_session_writes[sid] = task
         return task
 
-    local_reply: str | None = None
+    local_reply = doraemon_conversation(character, user_message)
     local_draft: dict[str, Any] | None = None
     local_tools: list[tuple[str, dict[str, Any]]] = []
     menu_catalog = None
     permitted = allowed_cart_tools(user_message)
     route = "model"
-    if CONFIRM_ONLY.fullmatch(" ".join(user_message.split())):
+    if local_reply is not None:
+        route = "persona_conversation"
+    elif CONFIRM_ONLY.fullmatch(" ".join(user_message.split())):
         local_reply = "Tap Confirm Order on your screen when you’re ready to send your cart to the kitchen."
         route = "confirm_guidance"
     elif permitted or is_grounded_menu_request(user_message):

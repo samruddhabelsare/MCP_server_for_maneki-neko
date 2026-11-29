@@ -627,6 +627,13 @@ async def test_verified_showcase_answers_and_multi_item_cart(
             for frame in frames
         )
 
+    greeting = await ask("Hi, Doraemon!")
+    assert "Namaste, dost!" in greeting and "event: draft" not in greeting
+    deciding = await ask("Can you help me choose?")
+    assert "snack or a full meal" in deciding and "event: draft" not in deciding
+    thanks = await ask("Thanks Doraemon!")
+    assert "Anytime, dost!" in thanks and "event: draft" not in thanks
+
     recommendation = await ask(
         "Choose one main and one drink from Mix Veg Curry, Mango Lassi, and Fresh Lime Soda. Keep the total at or below ₹250."
     )
